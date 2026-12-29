@@ -1,0 +1,32 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : enable
+
+// Entrada do `eh_proj` do bloco MTP do Qwen4: por token e stream, a coluna
+// `[enorm(emb) ; hnorm(h)_s]` em int8 — as `n_hc` colunas de um token em seguida.
+// Um workgroup em Y por coluna, uma lane por 4 valores, como no `hc_quant.comp`.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer EBuf { vec4 e[]; } eb;     // [n_tok][dim]
+layout(set = 0, binding = 1) readonly buffer HBuf { vec4 h[]; } hb;     // [n_tok][n_hc][dim]
+layout(set = 0, binding = 2) writeonly buffer XqBuf { int xq[]; } xqb;
+layout(set = 0, binding = 3) writeonly buffer XdBuf { float xd[]; } xdb;
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint n_hc;
+} pc;
+
+void main() {
+    uint col = gl_WorkGroupID.y;
+    uint dim4 = pc.dim / 4u;
+    uint i4 = gl_GlobalInvocationID.x;
+    if (i4 >= 2u * dim4) { return; }
+    vec4 v = i4 < dim4 ? eb.e[(col / pc.n_hc) * dim4 + i4] : hb.h[col * dim4 + i4 - dim4];
+    vec4 a = abs(v);
+    float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+    ivec4 q = ivec4(round(v * (amax > 0.0 ? 127.0 / amax : 0.0))) & 0xFF;
+    uint o = col * 2u * dim4 + i4;
+    xqb.xq[o] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+    if ((i4 & 7u) == 0u) { xdb.xd[o >> 3u] = amax / 127.0; }
+}

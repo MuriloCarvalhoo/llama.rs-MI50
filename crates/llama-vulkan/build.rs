@@ -55,6 +55,7 @@ fn main() {
         ("qsa_topk.comp", "QSA_TOPK_SPV"),
         ("qsa_attn.comp", "QSA_ATTN_SPV"),
         ("qsa_uniao.comp", "QSA_UNIAO_SPV"),
+        ("mtp_eh.comp", "MTP_EH_SPV"),
     ];
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());

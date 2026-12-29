@@ -297,7 +297,9 @@ fn gemm_para(cols: usize, ty: gguf::GgmlType) -> bool {
         }
         _ => false,
     };
-    gemm_prefill() && tipo_ok && gemm_largura_ok(cols)
+    // Acima de 256 só o `eh_proj` do MTP do Qwen4: uma coluna por stream e token.
+    let largura_ok = gemm_largura_ok(cols) || (cols > 256 && cols.is_multiple_of(32));
+    gemm_prefill() && tipo_ok && largura_ok
 }
 
 /// Slot de KV-cache de cada camada local e o total de slots.
@@ -618,19 +620,30 @@ pub(crate) struct MtpQwen4 {
     pub enorm: Buf,
     pub hnorm: Buf,
     pub norma_final: Buf,
-    /// Embedding do token amostrado, vindo do host.
+    /// Embeddings dos tokens do passo, vindos do host.
     pub emb_stage: Buf,
     pub b_emb: Buf,
-    /// Stream residual do tronco (ou do próprio bloco, na segunda proposta).
+    /// Stream residual do token anterior a cada um do passo: a linha 0 vem do passo passado
+    /// (o último token aceito) e as demais do próprio passo.
     pub b_h: Buf,
+    /// Stream do token anterior ao primeiro do verify. A segunda proposta escreve a linha 0
+    /// de `b_h`, e o verify ainda precisa da verdadeira.
+    pub h_prev: Buf,
     pub b_en: Buf,
     pub b_hn: Buf,
+    /// Colunas em int8 do `eh_proj`, uma por stream e token.
+    pub b_xq: Buf,
+    pub b_xd: Buf,
+    /// Posição da próxima proposta: a do token que a alimenta, como no tronco.
     pub len: RefCell<usize>,
 }
 
 impl MtpQwen4 {
-    fn bufs(&self) -> [&Buf; 8] {
+    fn bufs(&self) -> [&Buf; 11] {
         [
+            &self.h_prev,
+            &self.b_xq,
+            &self.b_xd,
             &self.enorm,
             &self.hnorm,
             &self.norma_final,
@@ -910,6 +923,8 @@ pub(crate) enum PipeId {
     QsaMarcar,
     QsaNumerar,
     QsaCopiar,
+    /// Entrada do bloco MTP do Qwen4 — `mtp_eh.comp`.
+    MtpEh,
 }
 
 impl PipeId {
@@ -982,6 +997,7 @@ impl PipeId {
             PipeId::QsaMarcar => "qsa_marcar",
             PipeId::QsaNumerar => "qsa_numerar",
             PipeId::QsaCopiar => "qsa_copiar",
+            PipeId::MtpEh => "mtp_eh",
         }
     }
 
@@ -1047,6 +1063,7 @@ impl PipeId {
             PipeId::QsaMarcar => (&[0, 1], &[1]),
             PipeId::QsaNumerar => (&[1], &[2, 3]),
             PipeId::QsaCopiar => (&[3, 4, 5], &[6, 7]),
+            PipeId::MtpEh => (&[0, 1], &[2, 3]),
             PipeId::MoeContar => (&[0], &[1]),
             PipeId::MoeRouter => (&[0, 1], &[2]),
             PipeId::MoeTopk => (&[0], &[1, 2]),
@@ -1133,6 +1150,10 @@ type MkMatvec<'a> = dyn Fn(&QWeight, &Buf, usize, usize) -> Result<PlannedOp, Ma
 type MkMatvecCom<'a> =
     dyn Fn(&QWeight, &Buf, (&Buf, &Buf), usize, usize) -> Result<PlannedOp, MatmulError> + 'a;
 
+/// Como [`MkMatvecCom`], com o número de colunas escolhido por quem chama (antes de `n_in`).
+type MkMatvecCols<'a> = dyn Fn(&QWeight, &Buf, (&Buf, &Buf), usize, usize, usize) -> Result<PlannedOp, MatmulError>
+    + 'a;
+
 /// Uma op do token. `Dispatch` usa um descriptor set pré-escrito; as cópias não.
 pub(crate) enum PlannedOp {
     Dispatch {
@@ -1158,6 +1179,9 @@ pub(crate) enum PlannedOp {
     Copia {
         src: vk::Buffer,
         dst: vk::Buffer,
+        /// Deslocamento em bytes na origem e no destino.
+        de: vk::DeviceSize,
+        para: vk::DeviceSize,
         bytes: vk::DeviceSize,
     },
     /// Copia o hidden de um dos tokens do último passo (`b_x`) para o buffer da cabeça.
@@ -1183,6 +1207,17 @@ pub(crate) enum PlannedOp {
 }
 
 impl PlannedOp {
+    /// Cópia do começo de `src` para o começo de `dst`.
+    fn copia(src: &Buf, dst: &Buf, bytes: vk::DeviceSize) -> Self {
+        Self::Copia {
+            src: src.buffer,
+            dst: dst.buffer,
+            de: 0,
+            para: 0,
+            bytes,
+        }
+    }
+
     /// Rótulo da op — o mesmo em `dbg_plano`, na timeline e na tabela do perfil.
     fn label(&self) -> &'static str {
         match self {
@@ -1586,6 +1621,7 @@ pub struct ResidentForward<'ctx> {
     pub(crate) qsa_marcar: ComputePipeline,
     pub(crate) qsa_numerar: ComputePipeline,
     pub(crate) qsa_copiar: ComputePipeline,
+    pub(crate) mtp_eh: ComputePipeline,
     pub(crate) desc_pool: vk::DescriptorPool,
     pub(crate) state: Option<ResidentState<'ctx>>,
     /// Clock fixo enquanto houver geração (ver `pstate.rs`). Só no backend carregado.
@@ -1967,6 +2003,7 @@ impl<'ctx> ResidentForward<'ctx> {
         let qsa_topk = ComputePipeline::with(d, crate::QSA_TOPK_SPV, 2, 8, &[])?;
         let qsa_attn = ComputePipeline::with(d, crate::QSA_ATTN_SPV, 8, 28, &[])?;
         let qsa_attn_cache = ComputePipeline::with(d, crate::QSA_ATTN_SPV, 8, 28, &[(0, 1)])?;
+        let mtp_eh = ComputePipeline::with(d, crate::MTP_EH_SPV, 4, 8, &[])?;
         let uniao = |modo| ComputePipeline::with(d, crate::QSA_UNIAO_SPV, 8, 8, &[(0, modo)]);
         let (qsa_marcar, qsa_numerar, qsa_copiar) = (uniao(0)?, uniao(1)?, uniao(2)?);
 
@@ -2059,6 +2096,7 @@ impl<'ctx> ResidentForward<'ctx> {
             qsa_marcar,
             qsa_numerar,
             qsa_copiar,
+            mtp_eh,
             desc_pool,
             state: None,
             pstate: None,
@@ -2519,11 +2557,20 @@ impl<'ctx> ResidentForward<'ctx> {
                     enorm: mk(&mut upl, &a.enorm)?,
                     hnorm: mk(&mut upl, &a.hnorm)?,
                     norma_final: mk(&mut upl, &a.shared_head_norm)?,
-                    emb_stage: Buf::host(ctx, phys, d, (config.n_embd * 4) as vk::DeviceSize)?,
-                    b_emb: nf1(config.n_embd)?,
-                    b_h: nf1(largo)?,
-                    b_en: nf1(config.n_embd)?,
-                    b_hn: nf1(largo)?,
+                    emb_stage: Buf::host(
+                        ctx,
+                        phys,
+                        d,
+                        (config.n_embd * nblk * 4) as vk::DeviceSize,
+                    )?,
+                    b_emb: nf(config.n_embd)?,
+                    b_h: nf1(largo * (nblk + 1))?,
+                    h_prev: nf1(largo)?,
+                    b_en: nf(config.n_embd)?,
+                    b_hn: nf(largo)?,
+                    // Duas metades por stream; o `eh_proj` roda em tiles de 32 colunas.
+                    b_xq: nf(largo * 2 / 32 * 8)?,
+                    b_xd: nf(largo * 2 / 32)?,
                     len: RefCell::new(0),
                 }),
                 _ => None,
@@ -2622,7 +2669,8 @@ impl<'ctx> ResidentForward<'ctx> {
                 output_norm_buf,
                 freq_buf,
                 // Só o primeiro shard faz o embedding lookup.
-                token_embd: shard.is_first().then_some(aux.token_embd),
+                // e a cabeça MTP do Qwen4, que mora no último.
+                token_embd: (shard.is_first() || mtp_qwen4).then_some(aux.token_embd),
                 embd_stage,
                 kcache,
                 vcache,
@@ -3676,11 +3724,11 @@ impl<'ctx> ResidentForward<'ctx> {
         // snapshot dela fica entre cada par consecutivo.
         for t in 0..n_tok {
             if t >= 1 {
-                plan.push(PlannedOp::Copia {
-                    src: da.janela.buffer,
-                    dst: da.janela_snap[t - 1].buffer,
-                    bytes: da.janela.size,
-                });
+                plan.push(PlannedOp::copia(
+                    &da.janela,
+                    &da.janela_snap[t - 1],
+                    da.janela.size,
+                ));
             }
             plan.push(mk(
                 PipeId::DnConv,
@@ -3722,11 +3770,11 @@ impl<'ctx> ResidentForward<'ctx> {
         // Recorrência, um token de cada vez, com o snapshot do estado entre eles.
         for t in 0..n_tok {
             if t >= 1 {
-                plan.push(PlannedOp::Copia {
-                    src: da.estado.buffer,
-                    dst: da.estado_snap[t - 1].buffer,
-                    bytes: da.estado.size,
-                });
+                plan.push(PlannedOp::copia(
+                    &da.estado,
+                    &da.estado_snap[t - 1],
+                    da.estado.size,
+                ));
             }
             plan.push(mk(
                 PipeId::DeltaNet,
@@ -4067,9 +4115,13 @@ impl<'ctx> ResidentForward<'ctx> {
             let (le, esc): (Vec<Faixa>, Vec<Faixa>) = match op {
                 PlannedOp::Dispatch { le, esc, .. } => (le.clone(), esc.clone()),
                 PlannedOp::Embed => (vec![tudo(&st.embd_stage)], vec![tudo(&st.b_x)]),
-                PlannedOp::Copia { src, dst, bytes } => {
-                    (vec![(*src, 0, *bytes)], vec![(*dst, 0, *bytes)])
-                }
+                PlannedOp::Copia {
+                    src,
+                    dst,
+                    de,
+                    para,
+                    bytes,
+                } => (vec![(*src, *de, *bytes)], vec![(*dst, *para, *bytes)]),
                 PlannedOp::CopiaHidden => match (&st.mtp, &st.mtp_qwen4) {
                     (Some(m), _) => (vec![tudo(&st.b_x)], vec![tudo(&m.b_h)]),
                     (_, Some(m)) => (vec![tudo(&st.b_x)], vec![tudo(&m.b_h)]),
@@ -4356,6 +4408,7 @@ impl<'ctx> ResidentForward<'ctx> {
         }
 
         self.preparar_ple(st, tokens, pos + 1 - n_tok)?;
+        self.preparar_mtp(st, tokens)?;
 
         let mut reserva = st.lote_cmds.iter();
         for (op_idx, op) in plan.iter().enumerate() {
@@ -4425,10 +4478,16 @@ impl<'ctx> ResidentForward<'ctx> {
                         d.cmd_copy_buffer(cmd, st.embd_stage.buffer, st.b_x.buffer, &[region]);
                     }
                 }
-                PlannedOp::Copia { src, dst, bytes } => {
+                PlannedOp::Copia {
+                    src,
+                    dst,
+                    de,
+                    para,
+                    bytes,
+                } => {
                     let region = vk::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: 0,
+                        src_offset: *de,
+                        dst_offset: *para,
                         size: *bytes,
                     };
                     // cmd em gravação; os dois buffers vivem no state, e `bytes`
@@ -4493,6 +4552,22 @@ impl<'ctx> ResidentForward<'ctx> {
         Ok(cmd)
     }
 
+    /// Deixa no staging os embeddings dos tokens do passo, para `plano_enche_mtp`.
+    fn preparar_mtp(&self, st: &ResidentState<'_>, tokens: &[u32]) -> Result<(), MatmulError> {
+        let (Some(m), Some(te)) = (&st.mtp_qwen4, &st.token_embd) else {
+            return Ok(());
+        };
+        let v = te
+            .linhas(tokens)
+            .map_err(|e| MatmulError::Modelo(e.to_string()))?;
+        let d = &self.dev.device;
+        let bytes = (v.len() * 4) as vk::DeviceSize;
+        d.map_memory(m.emb_stage.mem, 0, bytes, vk::MemoryMapFlags::empty())?
+            .escrever(&v);
+        d.unmap_memory(m.emb_stage.mem);
+        Ok(())
+    }
+
     /// Grava a atenção pelo caminho que o comprimento do contexto pede.
     fn gravar_atencao(
         &self,
@@ -4514,9 +4589,9 @@ impl<'ctx> ResidentForward<'ctx> {
                 self.full_barrier(cmd);
                 self.gravar_dispatch(cmd, &qsa.topk, c, pos, total_len, 1, 1);
                 self.full_barrier(cmd);
-                // A lista tem tamanho fixo: no decode, 4 fatias espalham as 16 cabeças
-                // pelos 60 CUs; no bloco os tokens já bastam.
-                let n_split = if n_tok == 1 { 4 } else { 1 };
+                // A lista tem tamanho fixo: no decode e no verify, 4 fatias espalham as 16
+                // cabeças pelos 60 CUs; no bloco os tokens já bastam.
+                let n_split = if n_tok <= VERIFY_TOK { 4 } else { 1 };
                 if let Some((ops, bits)) = &qsa.uniao {
                     d.cmd_fill_buffer(cmd, *bits, 0, vk::WHOLE_SIZE, 0);
                     for op in ops {
@@ -4621,10 +4696,16 @@ impl<'ctx> ResidentForward<'ctx> {
                 PlannedOp::Dispatch { .. } => {
                     self.gravar_dispatch(cmd, op, c, pos, total_len, 1, 1);
                 }
-                PlannedOp::Copia { src, dst, bytes } => {
+                PlannedOp::Copia {
+                    src,
+                    dst,
+                    de,
+                    para,
+                    bytes,
+                } => {
                     let region = vk::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: 0,
+                        src_offset: *de,
+                        dst_offset: *para,
                         size: *bytes,
                     };
                     // cmd em gravação; buffers vivos no state.
@@ -4649,6 +4730,11 @@ impl<'ctx> ResidentForward<'ctx> {
                     // `b_x` cobre `n_embd * nblk` floats e `hidden_idx` é menor
                     // que o bloco do último passo (ou o sentinel, que lê `m.b_x` em 0).
                     d.cmd_copy_buffer(cmd, src, m.b_h.buffer, &[region]);
+                    if let Some(q) = &st.mtp_qwen4
+                        && hidden_idx != llama_model::HIDDEN_CABECA
+                    {
+                        d.cmd_copy_buffer(cmd, src, q.h_prev.buffer, &[region]);
+                    }
                 }
                 PlannedOp::Atencao { .. } => {
                     self.gravar_atencao(cmd, op, c, pos, total_len, 1);
@@ -4691,6 +4777,10 @@ impl<'ctx> ResidentForward<'ctx> {
         let m = st.cabeca().ok_or_else(faltando)?;
         if st.mtp_plan.is_empty() || emb.len() != st.cfg.n_embd {
             return Err(faltando());
+        }
+        if st.mtp_qwen4.is_some() && hidden_idx != llama_model::HIDDEN_CABECA {
+            // No Qwen4 o cache da cabeça acompanha o do tronco (ver `plano_enche_mtp`).
+            *m.len.borrow_mut() = *st.len.borrow();
         }
         // O cache da cabeça anda duas posições por passo (as duas propostas, aceitas ou
         // não) e só zera no `reset_len`: numa sessão que reaproveita o prefixo entre
@@ -4828,6 +4918,7 @@ impl<'ctx> ResidentForward<'ctx> {
             PipeId::QsaMarcar => &self.qsa_marcar,
             PipeId::QsaNumerar => &self.qsa_numerar,
             PipeId::QsaCopiar => &self.qsa_copiar,
+            PipeId::MtpEh => &self.mtp_eh,
         }
     }
 
@@ -5063,7 +5154,7 @@ impl<'ctx> ResidentForward<'ctx> {
             // das linhas de saída — em silêncio.
             let largura = match modo {
                 _ if cols <= 1 => Modo::Decode,
-                Modo::Verify => Modo::Verify,
+                Modo::Verify if cols <= VERIFY_TOK => Modo::Verify,
                 _ => Modo::Batch,
             };
             // A ativação é lida uma vez para todas as linhas do wave; quantas linhas cada
@@ -5214,17 +5305,9 @@ impl<'ctx> ResidentForward<'ctx> {
         // casos o host escreve em `embd_stage` e a cópia entra no command buffer do token.
         let bloco_mtp = st.mtp_qwen4.as_ref().filter(|_| cabeca);
         if let Some(m) = bloco_mtp {
-            plan.extend(self.prologo_mtp(st, m)?);
-            // As 4 colunas (uma por stream) cabem na largura mínima do GEMM; as outras 28
-            // calculam lixo em posições de `b_x` que ninguém lê.
-            plan.push(mv_gen(
-                &m.eh_proj,
-                &st.b_x,
-                (&st.b_xq, &st.b_xd),
-                32,
-                2 * c.n_embd,
-                c.n_embd,
-            )?);
+            plan.push(PlannedOp::CopiaHidden);
+            plan.push(PlannedOp::copia(&m.emb_stage, &m.b_emb, nb(c.n_embd)));
+            plan.extend(self.prologo_mtp(st, m, 1, &mv_gen)?);
         } else {
             plan.push(PlannedOp::Embed);
         }
@@ -5674,6 +5757,10 @@ impl<'ctx> ResidentForward<'ctx> {
         }
 
         if c.shard.is_last() {
+            let enche = || match (&st.mtp_qwen4, cabeca) {
+                (Some(m), false) => self.plano_enche_mtp(st, m, n_tok, modo, &mv_gen, &mv_com),
+                _ => Ok(Vec::new()),
+            };
             let saida = st
                 .output_w
                 .as_ref()
@@ -5714,6 +5801,7 @@ impl<'ctx> ResidentForward<'ctx> {
                     c.n_embd,
                     c.vocab,
                 )?);
+                plan.extend(enche()?);
                 return Ok(plan);
             }
             if n_tok > 1 {
@@ -5736,6 +5824,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 c.n_embd,
                 c.vocab,
             )?);
+            plan.extend(enche()?);
         } else if rodou_camada {
             // Shard intermediário: a stream residual que segue para a próxima GPU precisa
             // do último residual, e aqui não há norma para absorvê-lo.
@@ -5843,57 +5932,179 @@ impl<'ctx> ResidentForward<'ctx> {
         ])
     }
 
-    /// Entrada do bloco MTP do Qwen4: por stream, `[enorm(emb) ; hnorm(h)_s]` já em int8 nas
-    /// colunas de `b_xq`/`b_xd` que o `eh_proj` lê. A `hnorm` é uma norma só sobre a stream
-    /// inteira (os `n_hc` streams juntos).
+    /// Entrada do bloco MTP do Qwen4 para `n_tok` tokens: de `b_emb` e `b_h` até a stream
+    /// residual do bloco em `b_x`. A `hnorm` é uma norma só sobre a stream inteira.
     fn prologo_mtp(
         &self,
         st: &ResidentState<'_>,
         m: &MtpQwen4,
+        n_tok: usize,
+        mv_gen: &MkMatvecCols<'_>,
     ) -> Result<Vec<PlannedOp>, MatmulError> {
         let c = &st.cfg;
         let n_hc = c.qwen4.as_ref().map_or(1, |q| q.n_hc);
-        let nb = |n: usize| (n * 4) as vk::DeviceSize;
         let norma = |x: &Buf, w: &Buf, dst: &Buf, dim: usize| {
             let mut v = Vec::with_capacity(20);
-            for n in [dim, 1, 2] {
+            for n in [dim, n_tok, 2] {
                 v.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
             }
             v.extend_from_slice(&c.rms_eps.to_le_bytes());
             v.extend_from_slice(&u32::try_from(dim).unwrap_or(u32::MAX).to_le_bytes());
+            let bytes = (dim * n_tok * 4) as vk::DeviceSize;
             let binds = [
-                (x.buffer, 0, nb(dim)),
+                (x.buffer, 0, bytes),
                 (w.buffer, 0, w.size),
-                (x.buffer, 0, nb(dim)),
-                (dst.buffer, 0, nb(dim)),
+                (x.buffer, 0, bytes),
+                (dst.buffer, 0, bytes),
             ];
-            self.mk_op(PipeId::DnNorm, &binds, 1, PushSpec::Static(v))
+            let grupos = u32::try_from(n_tok).unwrap_or(u32::MAX);
+            self.mk_op(PipeId::DnNorm, &binds, grupos, PushSpec::Static(v))
         };
-        let mut plan = vec![
-            PlannedOp::CopiaHidden,
-            PlannedOp::Copia {
-                src: m.emb_stage.buffer,
-                dst: m.b_emb.buffer,
-                bytes: nb(c.n_embd),
-            },
+        let cols = n_hc * n_tok;
+        Ok(vec![
             norma(&m.b_emb, &m.enorm, &m.b_en, c.n_embd)?,
             norma(&m.b_h, &m.hnorm, &m.b_hn, c.largura())?,
-        ];
-        let blocos = c.n_embd / 32;
-        for s in 0..n_hc {
-            for (metade, src, off) in [(0, &m.b_en, 0), (1, &m.b_hn, s * c.n_embd)] {
-                let b = (s * 2 + metade) * blocos;
-                plan.push(self.mk_op(
-                    PipeId::QuantizeX,
+            Self::com_y(
+                self.mk_op(
+                    PipeId::MtpEh,
                     &[
-                        (src.buffer, nb(off), nb(c.n_embd)),
-                        (st.b_xq.buffer, nb(b * 8), nb(blocos * 8)),
-                        (st.b_xd.buffer, nb(b), nb(blocos)),
+                        (m.b_en.buffer, 0, m.b_en.size),
+                        (m.b_hn.buffer, 0, m.b_hn.size),
+                        (m.b_xq.buffer, 0, m.b_xq.size),
+                        (m.b_xd.buffer, 0, m.b_xd.size),
                     ],
-                    Self::groups_for(blocos),
-                    push_u32(&[c.n_embd, 0, 0]),
-                )?);
+                    u32::try_from((2 * c.n_embd).div_ceil(1024)).unwrap_or(u32::MAX),
+                    push_u32(&[c.n_embd, n_hc]),
+                )?,
+                u32::try_from(cols).unwrap_or(u32::MAX),
+            ),
+            // O GEMM anda em tiles de 32 colunas: as que sobram calculam lixo em posições de
+            // `b_x` que ninguém lê.
+            mv_gen(
+                &m.eh_proj,
+                &st.b_x,
+                (&m.b_xq, &m.b_xd),
+                cols.next_multiple_of(32),
+                2 * c.n_embd,
+                c.n_embd,
+            )?,
+        ])
+    }
+
+    /// Enche o KV-cache (e as chaves do indexer) do bloco MTP com os tokens do passo que o
+    /// tronco acabou de fazer, usando os estados verdadeiros dele: sem isso a cabeça propõe sem
+    /// ter visto o prompt. Do bloco só roda o que leva a K e V. No fim `b_x` volta a ter a
+    /// stream do tronco, que a próxima proposta lê.
+    fn plano_enche_mtp(
+        &self,
+        st: &ResidentState<'_>,
+        m: &MtpQwen4,
+        n_tok: usize,
+        modo: Modo,
+        mv_gen: &MkMatvecCols<'_>,
+        mv_com: &MkMatvecCom<'_>,
+    ) -> Result<Vec<PlannedOp>, MatmulError> {
+        let faltando = || MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        let c = &st.cfg;
+        let (lq, la) = st
+            .qw
+            .get(c.n_layer)
+            .zip(st.aux.get(c.n_layer))
+            .ok_or_else(faltando)?;
+        let (
+            MixerQ::Attn { attn_k, attn_v, .. },
+            Some([hc, _]),
+            Some(indexer),
+            Some(k_norm),
+            Some(kc),
+            Some(vc),
+        ) = (
+            &lq.mixer,
+            &lq.hc,
+            &la.indexer,
+            &la.k_norm,
+            st.kcache.last(),
+            st.vcache.last(),
+        )
+        else {
+            return Err(faltando());
+        };
+        let nt = u32::try_from(n_tok).unwrap_or(1);
+        let nbt = |n: usize| (n * n_tok * 4) as vk::DeviceSize;
+        let linha = (c.largura() * 4) as vk::DeviceSize;
+        let entre = |src: &Buf, de: vk::DeviceSize, dst: &Buf, para: vk::DeviceSize, bytes| {
+            PlannedOp::Copia {
+                src: src.buffer,
+                dst: dst.buffer,
+                de,
+                para,
+                bytes,
             }
+        };
+        let mut plan = vec![
+            if modo == Modo::Verify {
+                entre(&m.h_prev, 0, &m.b_h, 0, linha)
+            } else {
+                // A linha 0 já é a do último token do passo anterior.
+                entre(&m.b_h, 0, &m.h_prev, 0, linha)
+            },
+            entre(&st.b_x, 0, &m.b_h, linha, linha * u64::from(nt)),
+            PlannedOp::copia(&m.emb_stage, &m.b_emb, nbt(c.n_embd)),
+        ];
+        plan.extend(self.prologo_mtp(st, m, n_tok, mv_gen)?);
+        plan.extend(self.plano_hc(st, hc, &la.attn_norm, None, n_tok, mv_com)?);
+        plan.extend(self.plano_indexer(st, indexer, n_tok)?);
+        let ativ = (&st.b_xq, &st.b_xd);
+        plan.push(mv_com(attn_k, &st.b_k, ativ, c.n_embd, c.kv_dim)?);
+        plan.push(mv_com(attn_v, &st.b_v, ativ, c.n_embd, c.kv_dim)?);
+        let heads = c.n_head_kv * n_tok;
+        let mut push = Vec::with_capacity(20);
+        for n in [c.head_dim, heads, 2] {
+            push.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+        }
+        push.extend_from_slice(&c.rms_eps.to_le_bytes());
+        push.extend_from_slice(&u32::try_from(c.head_dim).unwrap_or(0).to_le_bytes());
+        plan.push(self.mk_op(
+            PipeId::DnNorm,
+            &[
+                (st.b_k.buffer, 0, nbt(c.kv_dim)),
+                (k_norm.buffer, 0, k_norm.size),
+                (st.b_k.buffer, 0, nbt(c.kv_dim)),
+                (st.b_k.buffer, 0, nbt(c.kv_dim)),
+            ],
+            u32::try_from(heads).unwrap_or(u32::MAX),
+            PushSpec::Static(push),
+        )?);
+        plan.push(Self::com_y(
+            self.mk_op(
+                PipeId::Rope,
+                &[
+                    (st.b_k.buffer, 0, nbt(c.kv_dim)),
+                    (st.freq_buf.buffer, 0, st.freq_buf.size),
+                ],
+                Self::groups_for(c.n_head_kv * (c.rope_dim / 2)),
+                PushSpec::Rope {
+                    n_head: c.n_head_kv as u32,
+                    stride: c.head_dim as u32,
+                },
+            )?,
+            nt,
+        ));
+        plan.push(self.mk_op(
+            PipeId::KvPack,
+            &[
+                (st.b_k.buffer, 0, nbt(c.kv_dim)),
+                (st.b_v.buffer, 0, nbt(c.kv_dim)),
+                (kc.buffer, 0, kc.size),
+                (vc.buffer, 0, vc.size),
+            ],
+            Self::groups_for(c.kv_dim * n_tok / 2),
+            PushSpec::KvPack { slot: 0, n_tok: nt },
+        )?);
+        plan.push(entre(&m.b_h, linha, &st.b_x, 0, linha * u64::from(nt)));
+        // Depois de um verify quem escolhe o último aceito é a proposta seguinte.
+        if modo != Modo::Verify {
+            plan.push(entre(&m.b_h, linha * u64::from(nt), &m.b_h, 0, linha));
         }
         Ok(plan)
     }
@@ -6040,11 +6251,7 @@ impl<'ctx> ResidentForward<'ctx> {
         }
         push_gate.extend_from_slice(&c.rms_eps.to_le_bytes());
         let mut plan = vec![
-            PlannedOp::Copia {
-                src: p.stage.buffer,
-                dst: p.emb.buffer,
-                bytes: nbt(c.n_embd),
-            },
+            PlannedOp::copia(&p.stage, &p.emb, nbt(c.n_embd)),
             proj(&p.key, &p.b_key, largo)?,
             proj(&p.value, &p.b_value, c.n_embd)?,
             Self::com_y(
@@ -6078,11 +6285,7 @@ impl<'ctx> ResidentForward<'ctx> {
                     .hist_snap
                     .get(t - 1)
                     .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
-                plan.push(PlannedOp::Copia {
-                    src: p.hist.buffer,
-                    dst: snap.buffer,
-                    bytes: p.hist.size,
-                });
+                plan.push(PlannedOp::copia(&p.hist, snap, p.hist.size));
             }
             let em = |b: &Buf, n: usize| (b.buffer, f(n) * t as vk::DeviceSize, f(n));
             plan.push(self.mk_op(
@@ -6427,11 +6630,7 @@ impl<'ctx> ResidentForward<'ctx> {
         };
 
         // 1. Prólogo: as duas normas escrevendo nas duas metades de `b_eh`.
-        plan.push(PlannedOp::Copia {
-            src: m.emb_stage.buffer,
-            dst: m.b_emb.buffer,
-            bytes: nb(c.n_embd),
-        });
+        plan.push(PlannedOp::copia(&m.emb_stage, &m.b_emb, nb(c.n_embd)));
         plan.push(PlannedOp::CopiaHidden);
         plan.extend(norma(&m.b_emb, &m.b_emb, &m.enorm, false, &m.b_eh, 0)?);
         plan.extend(norma(&m.b_h, &m.b_h, &m.hnorm, false, &m.b_eh, c.n_embd)?);

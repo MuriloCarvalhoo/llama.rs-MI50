@@ -81,3 +81,4 @@ pub(crate) const QSA_SCORE_SPV: &[u8] = include_bytes!(concat!(env!("QSA_SCORE_S
 pub(crate) const QSA_TOPK_SPV: &[u8] = include_bytes!(concat!(env!("QSA_TOPK_SPV")));
 pub(crate) const QSA_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("QSA_ATTN_SPV")));
 pub(crate) const QSA_UNIAO_SPV: &[u8] = include_bytes!(concat!(env!("QSA_UNIAO_SPV")));
+pub(crate) const MTP_EH_SPV: &[u8] = include_bytes!(concat!(env!("MTP_EH_SPV")));
