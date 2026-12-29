@@ -332,13 +332,24 @@ impl VulkanDevice {
                     .iter()
                     .all(|&n| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n)))
             });
-        let extensoes = EXTENSOES_P2P.map(std::ffi::CStr::as_ptr);
+        let mut coerente =
+            vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default().device_coherent_memory(true);
+        let extensoes: Vec<_> = EXTENSOES_P2P
+            .iter()
+            .chain(&[ash::amd::device_coherent_memory::NAME])
+            .map(|n| n.as_ptr())
+            .collect();
         let create_info = vk::DeviceCreateInfo {
             queue_create_info_count: 1,
             p_queue_create_infos: &queue_info,
             enabled_extension_count: if tem_p2p { extensoes.len() as u32 } else { 0 },
             pp_enabled_extension_names: extensoes.as_ptr(),
             ..Default::default()
+        };
+        let create_info = if tem_p2p {
+            create_info.push_next(&mut coerente)
+        } else {
+            create_info
         };
         // `create_info`, `extensoes` e `queue_info` vivem na mesma stack frame até a chamada retornar.
         let device = ctx.instance.create_device(phys.handle, &create_info)?;

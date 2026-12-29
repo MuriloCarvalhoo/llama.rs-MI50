@@ -1,0 +1,34 @@
+#version 450
+
+// Troca de um vetor entre as duas GPUs no meio de um command buffer, sem voltar ao host.
+//   MODO 0: escreve o vetor local no buffer que a outra lê, com a rodada em cada uvec4
+//   MODO 1: espera a rodada da outra em cada uvec4 e combina com o local
+// O marcador vai junto do dado porque com ordem relaxada um sinal separado pode chegar antes.
+// A espera é limitada: sem a outra GPU o shader desiste, em vez de prender a fila.
+
+layout(constant_id = 0) const uint MODO = 0u;
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) buffer LBuf { uvec4 x[]; } loc;
+layout(set = 0, binding = 1) coherent volatile buffer RBuf { uvec4 x[]; } rem;
+
+layout(push_constant) uniform PC { uint n; uint rodada; uint off; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) { return; }
+    uvec4 l = loc.x[i];
+    if (MODO == 0u) {
+        rem.x[pc.off + i] = uvec4(l.xyz, pc.rodada);
+        return;
+    }
+    if (l.w != 0u) { return; }   // já desistiu numa rodada anterior
+    for (uint k = 0u; k < 200000u; k++) {
+        uvec4 r = rem.x[pc.off + i];
+        if (r.w == pc.rodada) {
+            loc.x[i] = uvec4(l.xyz * 3u + r.xyz * 5u + pc.rodada, 0u);
+            return;
+        }
+    }
+    loc.x[i].w = pc.rodada;
+}
