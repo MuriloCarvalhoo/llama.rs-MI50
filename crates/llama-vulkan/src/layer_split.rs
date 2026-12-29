@@ -101,7 +101,21 @@ impl<'ctx> LayerSplitForward<'ctx> {
                     }
                     _ => None,
                 };
-                match por_potencia {
+                // No Qwen4 o que sobra de VRAM vira KV-cache, e o que não couber vai para a RAM:
+                // a mesma folga nas duas placas é a que põe mais camadas de KV na VRAM.
+                let por_folga = match (free.as_slice(), config.qwen4.is_some()) {
+                    ([f0, f1], true) => {
+                        let bytes: Vec<u64> =
+                            raw.layers.iter().map(|c| c.bytes_totais() as u64).collect();
+                        Some(ponto_por_folga(
+                            &bytes,
+                            raw.output.bytes.len() as u64,
+                            [*f0, *f1],
+                        ))
+                    }
+                    _ => None,
+                };
+                match por_folga.or(por_potencia) {
                     Some(n) => vec![(0, n), (n, config.n_layer)],
                     None => Self::split_points(&free, config.n_layer),
                 }
@@ -452,6 +466,21 @@ pub(crate) fn ponto_por_potencia(
     (lado0 <= livre[0] && lado1 <= livre[1]).then_some(n)
 }
 
+/// Fronteira que deixa as duas GPUs com a folga de VRAM mais parecida: `bytes[l]` por camada,
+/// `extra_ultimo` na segunda.
+pub(crate) fn ponto_por_folga(bytes: &[u64], extra_ultimo: u64, livre: [u64; 2]) -> usize {
+    let total: u64 = bytes.iter().sum::<u64>() + extra_ultimo;
+    let mut antes = 0u64;
+    let mut melhor = (i128::MAX, 1);
+    for (n, camada) in (1..bytes.len()).zip(bytes) {
+        antes += camada;
+        let folga0 = i128::from(livre[0]) - i128::from(antes);
+        let folga1 = i128::from(livre[1]) - i128::from(total - antes);
+        melhor = melhor.min(((folga0 - folga1).abs(), n));
+    }
+    melhor.1
+}
+
 #[cfg(test)]
 mod tests {
     use super::LayerSplitForward as L;
@@ -473,6 +502,20 @@ mod tests {
         assert_eq!(
             super::ponto_por_potencia([190, 110], &[gib / 2; 40], 0, [12 * gib, 16 * gib]),
             None
+        );
+    }
+
+    #[test]
+    fn folga_igual_desconta_a_projecao_da_segunda() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::ponto_por_folga(&[gib; 10], 0, [16 * gib; 2]), 5);
+        assert_eq!(
+            super::ponto_por_folga(&[gib; 10], 2 * gib, [16 * gib; 2]),
+            6
+        );
+        assert_eq!(
+            super::ponto_por_folga(&[gib; 10], 0, [14 * gib, 16 * gib]),
+            4
         );
     }
 

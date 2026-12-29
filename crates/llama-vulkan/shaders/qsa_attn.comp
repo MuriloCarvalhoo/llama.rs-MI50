@@ -17,6 +17,13 @@ layout(set = 0, binding = 2) readonly buffer VBuf { uvec4 v4[]; } vb;
 layout(set = 0, binding = 3) writeonly buffer PBuf { float p[]; } pbuf;
 layout(set = 0, binding = 4) readonly buffer LBuf { uint l[]; } lista;   // [n_tok][TOP + 1]
 const uint TOP = 512u;
+// CACHE = 1: o KV desta camada está na RAM, e `qsa_uniao.comp` trouxe os blocos escolhidos
+// para as vagas de `kc`/`vc`; o que não ganhou vaga, e a cauda, vem direto da RAM.
+layout(constant_id = 0) const uint CACHE = 0u;
+const uint CAP = 16384u;
+layout(set = 0, binding = 5) readonly buffer KcBuf { uvec4 k4[]; } kc;
+layout(set = 0, binding = 6) readonly buffer VcBuf { uvec4 v4[]; } vc;
+layout(set = 0, binding = 7) readonly buffer VagaBuf { uint v[]; } vaga;
 
 layout(push_constant) uniform PC {
     uint n_head; uint n_head_kv; uint head_dim;
@@ -91,12 +98,27 @@ void main() {
     float m = -1.0e30;
     float l = 0.0;
     for (uint j = ini + w * NG + g; j < fim; j += NWAVE * NG) {
-        uint pos = j < n_bloco ? lista.l[l_base + 1u + (j >> 2u)] * 4u + (j & 3u) : cauda + j - n_bloco;
+        uint pos = cauda + j - n_bloco;
+        bool na_vram = false;
+        if (j < n_bloco) {
+            uint b = lista.l[l_base + 1u + (j >> 2u)];
+            uint o = CACHE != 0u ? vaga.v[b] : CAP;
+            na_vram = o < CAP;
+            pos = (na_vram ? o : b) * 4u + (j & 3u);
+        }
         uint base4 = (pc.kv_layer_off + pos * pc.kv_dim + kv_h * pc.head_dim + li * DPL) >> 3u;
-        uvec4 k0 = kb.k4[base4];
-        uvec4 k1 = kb.k4[base4 + 1u];
-        uvec4 v0 = vb.v4[base4];
-        uvec4 v1 = vb.v4[base4 + 1u];
+        uvec4 k0, k1, v0, v1;
+        if (na_vram) {
+            k0 = kc.k4[base4];
+            k1 = kc.k4[base4 + 1u];
+            v0 = vc.v4[base4];
+            v1 = vc.v4[base4 + 1u];
+        } else {
+            k0 = kb.k4[base4];
+            k1 = kb.k4[base4 + 1u];
+            v0 = vb.v4[base4];
+            v1 = vb.v4[base4 + 1u];
+        }
 
         float s = dot8(k1, qd, 8u, dot8(k0, qd, 0u, 0.0));
         // Todas as lanes de um grupo estão no mesmo `j`: o xor com offset < G não sai dele.

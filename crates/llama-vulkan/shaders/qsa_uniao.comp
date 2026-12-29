@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// QSA com o KV na RAM: junta os blocos que os tokens do passo escolheram e traz cada um **uma
+// vez** para a VRAM. Sem isto cada token do bloco de prefill relia as suas ~2 mil posições
+// pelo PCIe (1 GB por camada e bloco de 256), quase sempre as mesmas.
+//
+//   MODO 0: bits[b] = algum token escolheu o bloco b        (bits zerado antes, pelo host)
+//   MODO 1: vaga[b] = ordem do bloco entre os escolhidos; lista = [n, b_0, b_1, ...]
+//   MODO 2: copia K e V do bloco lista[i] para a vaga i
+//
+// Blocos além de CAP vagas ficam com `vaga >= CAP`, e a atenção os lê direto da RAM.
+
+layout(constant_id = 0) const uint MODO = 0u;
+layout(local_size_x = 512) in;
+const uint NW = 8u;
+const uint TOP = 512u;
+const uint CAP = 16384u;
+// K (ou V) de um bloco: 4 posições × 512 dimensões em f16 (4 KiB) = 256 uvec4.
+const uint V4_BLOCO = 256u;
+
+layout(set = 0, binding = 0) readonly buffer SBuf { uint l[]; } sel;       // [n_tok][TOP + 1]
+layout(set = 0, binding = 1) buffer BBuf { uint b[]; } bits;
+layout(set = 0, binding = 2) writeonly buffer VBuf { uint v[]; } vaga;
+layout(set = 0, binding = 3) buffer LBuf { uint l[]; } lista;
+layout(set = 0, binding = 4) readonly buffer KR { uvec4 x[]; } k_ram;
+layout(set = 0, binding = 5) readonly buffer VR { uvec4 x[]; } v_ram;
+layout(set = 0, binding = 6) writeonly buffer KV { uvec4 x[]; } k_vram;
+layout(set = 0, binding = 7) writeonly buffer VV { uvec4 x[]; } v_vram;
+
+layout(push_constant) uniform PC {
+    uint total_len;
+    uint n_tok;
+} pc;
+
+shared uint conta[NW];
+
+void marcar() {
+    uint base = gl_WorkGroupID.x * (TOP + 1u);
+    uint i = gl_LocalInvocationID.x;
+    if (i >= sel.l[base]) { return; }
+    uint b = sel.l[base + 1u + i];
+    atomicOr(bits.b[b >> 5u], 1u << (b & 31u));
+}
+
+void numerar() {
+    uint lane = gl_SubgroupInvocationID;
+    uint w = gl_SubgroupID;
+    uint n = (pc.total_len / 4u + 31u) / 32u;
+    uint por_wave = (n + 64u * NW - 1u) / (64u * NW) * 64u;
+    uint ini = w * por_wave;
+    uint fim = min(ini + por_wave, n);
+    uint c = 0u;
+    for (uint i = ini + lane; i < fim; i += 64u) { c += uint(bitCount(bits.b[i])); }
+    c = subgroupAdd(c);
+    if (lane == 0u) { conta[w] = c; }
+    barrier();
+    uint p = 0u;
+    uint total = 0u;
+    for (uint k = 0u; k < NW; k++) {
+        if (k < w) { p += conta[k]; }
+        total += conta[k];
+    }
+    if (gl_LocalInvocationID.x == 0u) { lista.l[0] = min(total, CAP); }
+    // Laço uniforme na wave: a soma de prefixo precisa das 64 lanes.
+    for (uint i0 = ini; i0 < fim; i0 += 64u) {
+        uint i = i0 + lane;
+        uint m = i < fim ? bits.b[i] : 0u;
+        uint quantos = uint(bitCount(m));
+        uint o = p + subgroupExclusiveAdd(quantos);
+        while (m != 0u) {
+            uint b = i * 32u + uint(findLSB(m));
+            vaga.v[b] = o;
+            if (o < CAP) { lista.l[1u + o] = b; }
+            o++;
+            m &= m - 1u;
+        }
+        p += subgroupAdd(quantos);
+    }
+}
+
+void copiar() {
+    // Dois blocos por workgroup, uma lane por uvec4.
+    uint i = gl_WorkGroupID.x * 2u + gl_LocalInvocationID.x / V4_BLOCO;
+    if (i >= lista.l[0]) { return; }
+    uint e = gl_LocalInvocationID.x % V4_BLOCO;
+    uint b = lista.l[1u + i];
+    k_vram.x[i * V4_BLOCO + e] = k_ram.x[b * V4_BLOCO + e];
+    v_vram.x[i * V4_BLOCO + e] = v_ram.x[b * V4_BLOCO + e];
+}
+
+void main() {
+    if (MODO == 0u) {
+        marcar();
+    } else if (MODO == 1u) {
+        numerar();
+    } else {
+        copiar();
+    }
+}
