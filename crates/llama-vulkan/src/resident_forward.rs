@@ -559,6 +559,8 @@ fn qsa_ligada() -> bool {
 }
 /// Blocos por workgroup do `qsa_score.comp`.
 const QSA_BLOCOS_POR_WG: u32 = 32;
+/// Idem, do `qsa_score_bloco.comp`.
+const QSA_BLOCOS_POR_WG_LOTE: u32 = 128;
 
 /// Posições no anel do `qsa_pool.comp`: as 3 de um bloco aberto mais as duas janelas que o MTP
 /// pode desfazer cabem sem uma apagar a outra.
@@ -932,6 +934,7 @@ pub(crate) enum PipeId {
     /// Atenção esparsa do Qwen4 — ver `Qsa`.
     QsaPool,
     QsaScore,
+    QsaScoreBloco,
     QsaTopk,
     QsaAttn,
     QsaAttnCache,
@@ -1006,6 +1009,7 @@ impl PipeId {
             PipeId::PleConv => "ple_conv",
             PipeId::QsaPool => "qsa_pool",
             PipeId::QsaScore => "qsa_score",
+            PipeId::QsaScoreBloco => "qsa_score_bloco",
             PipeId::QsaTopk => "qsa_topk",
             PipeId::QsaAttn => "qsa_attn",
             PipeId::QsaAttnCache => "qsa_attn_cache",
@@ -1072,7 +1076,7 @@ impl PipeId {
             PipeId::PleConv => (&[0, 1, 2, 3, 4, 5], &[0, 5]),
             // chaves cruas, anel → chaves dos blocos (modo 0) ou anel (modo 1).
             PipeId::QsaPool => (&[0, 1, 2, 3], &[1, 4]),
-            PipeId::QsaScore => (&[0, 1], &[2]),
+            PipeId::QsaScore | PipeId::QsaScoreBloco => (&[0, 1], &[2]),
             PipeId::QsaTopk => (&[0], &[1]),
             PipeId::QsaAttn | PipeId::QsaAttnCache => (&[0, 1, 2, 4, 5, 6, 7], &[3]),
             PipeId::QsaMarcar => (&[0, 1], &[1]),
@@ -1632,6 +1636,7 @@ pub struct ResidentForward<'ctx> {
     pub(crate) ple_conv: ComputePipeline,
     pub(crate) qsa_pool: ComputePipeline,
     pub(crate) qsa_score: ComputePipeline,
+    pub(crate) qsa_score_bloco: ComputePipeline,
     pub(crate) qsa_topk: ComputePipeline,
     pub(crate) qsa_attn: ComputePipeline,
     pub(crate) qsa_attn_cache: ComputePipeline,
@@ -2019,6 +2024,7 @@ impl<'ctx> ResidentForward<'ctx> {
         let ple_conv = ComputePipeline::with(d, crate::PLE_CONV_SPV, 6, 12, &[])?;
         let qsa_pool = ComputePipeline::with(d, crate::QSA_POOL_SPV, 5, 16, &[])?;
         let qsa_score = ComputePipeline::with(d, crate::QSA_SCORE_SPV, 3, 8, &[])?;
+        let qsa_score_bloco = ComputePipeline::with(d, crate::QSA_SCORE_BLOCO_SPV, 3, 8, &[])?;
         let qsa_topk = ComputePipeline::with(d, crate::QSA_TOPK_SPV, 2, 8, &[])?;
         let qsa_attn = ComputePipeline::with(d, crate::QSA_ATTN_SPV, 8, 28, &[])?;
         let qsa_attn_cache = ComputePipeline::with(d, crate::QSA_ATTN_SPV, 8, 28, &[(0, 1)])?;
@@ -2109,6 +2115,7 @@ impl<'ctx> ResidentForward<'ctx> {
             ple_conv,
             qsa_pool,
             qsa_score,
+            qsa_score_bloco,
             qsa_topk,
             qsa_attn,
             qsa_attn_cache,
@@ -4444,6 +4451,7 @@ impl<'ctx> ResidentForward<'ctx> {
         let groups = match pipe {
             // Só os blocos que o contexto já tem.
             PipeId::QsaScore => (total_len / QSA_POOL as u32).div_ceil(QSA_BLOCOS_POR_WG),
+            PipeId::QsaScoreBloco => (total_len / QSA_POOL as u32).div_ceil(QSA_BLOCOS_POR_WG_LOTE),
             _ => *groups,
         };
         d.cmd_dispatch(cmd, groups, *groups_y, groups_z);
@@ -5057,6 +5065,7 @@ impl<'ctx> ResidentForward<'ctx> {
             PipeId::PleConv => &self.ple_conv,
             PipeId::QsaPool => &self.qsa_pool,
             PipeId::QsaScore => &self.qsa_score,
+            PipeId::QsaScoreBloco => &self.qsa_score_bloco,
             PipeId::QsaTopk => &self.qsa_topk,
             PipeId::QsaAttn => &self.qsa_attn,
             PipeId::QsaAttnCache => &self.qsa_attn_cache,
@@ -5750,62 +5759,73 @@ impl<'ctx> ResidentForward<'ctx> {
                     Ok::<_, MatmulError>(Self::com_y(op, nt))
                 };
                 let qsa = match (&la.indexer, &st.qsa) {
-                    (Some(i), Some(b)) => Some(Box::new(Qsa {
-                        score: Self::com_y(
-                            mk(
-                                PipeId::QsaScore,
+                    (Some(i), Some(b)) => {
+                        // Com poucos tokens a versão do bloco deixaria quase todas as lanes à toa.
+                        let (score, tokens_por_wg) = if n_tok > VERIFY_TOK {
+                            (PipeId::QsaScoreBloco, 16)
+                        } else {
+                            (PipeId::QsaScore, 8)
+                        };
+                        Some(Box::new(Qsa {
+                            score: Self::com_y(
+                                mk(
+                                    score,
+                                    &[
+                                        (b.q.buffer, 0, b.q.size),
+                                        (i.chaves.buffer, 0, i.chaves.size),
+                                        (b.nota.buffer, 0, b.nota.size),
+                                    ],
+                                    1, // sai de `total_len`, na gravação
+                                    PushSpec::Qsa { n_tok: nt },
+                                )?,
+                                nt.div_ceil(tokens_por_wg),
+                            ),
+                            topk: mk(
+                                PipeId::QsaTopk,
                                 &[
-                                    (b.q.buffer, 0, b.q.size),
-                                    (i.chaves.buffer, 0, i.chaves.size),
                                     (b.nota.buffer, 0, b.nota.size),
+                                    (b.sel.buffer, 0, b.sel.size),
                                 ],
-                                1, // sai de `total_len`, na gravação
+                                nt,
                                 PushSpec::Qsa { n_tok: nt },
                             )?,
-                            nt.div_ceil(8),
-                        ),
-                        topk: mk(
-                            PipeId::QsaTopk,
-                            &[
-                                (b.nota.buffer, 0, b.nota.size),
-                                (b.sel.buffer, 0, b.sel.size),
-                            ],
-                            nt,
-                            PushSpec::Qsa { n_tok: nt },
-                        )?,
-                        attn: atencao_lista(PipeId::QsaAttn, (kc, vc, &b.sel))?,
-                        uniao: match &b.uniao {
-                            Some(u) if modo == Modo::Batch && slot >= st.kv_na_vram => {
-                                let passo = |pipe: PipeId, grupos: usize| {
-                                    mk(
-                                        pipe,
-                                        &[
-                                            (b.sel.buffer, 0, b.sel.size),
-                                            (u.bits.buffer, 0, u.bits.size),
-                                            (u.vaga.buffer, 0, u.vaga.size),
-                                            (u.lista.buffer, 0, u.lista.size),
-                                            (kc.buffer, 0, kc.size),
-                                            (vc.buffer, 0, vc.size),
-                                            (u.k.buffer, 0, u.k.size),
-                                            (u.v.buffer, 0, u.v.size),
+                            attn: atencao_lista(PipeId::QsaAttn, (kc, vc, &b.sel))?,
+                            uniao: match &b.uniao {
+                                Some(u) if modo == Modo::Batch && slot >= st.kv_na_vram => {
+                                    let passo = |pipe: PipeId, grupos: usize| {
+                                        mk(
+                                            pipe,
+                                            &[
+                                                (b.sel.buffer, 0, b.sel.size),
+                                                (u.bits.buffer, 0, u.bits.size),
+                                                (u.vaga.buffer, 0, u.vaga.size),
+                                                (u.lista.buffer, 0, u.lista.size),
+                                                (kc.buffer, 0, kc.size),
+                                                (vc.buffer, 0, vc.size),
+                                                (u.k.buffer, 0, u.k.size),
+                                                (u.v.buffer, 0, u.v.size),
+                                            ],
+                                            u32::try_from(grupos).unwrap_or(u32::MAX),
+                                            PushSpec::Qsa { n_tok: nt },
+                                        )
+                                    };
+                                    Some((
+                                        [
+                                            passo(PipeId::QsaMarcar, n_tok)?,
+                                            passo(PipeId::QsaNumerar, 1)?,
+                                            passo(PipeId::QsaCopiar, QSA_VAGAS / 2)?,
+                                            atencao_lista(
+                                                PipeId::QsaAttnCache,
+                                                (&u.k, &u.v, &u.vaga),
+                                            )?,
                                         ],
-                                        u32::try_from(grupos).unwrap_or(u32::MAX),
-                                        PushSpec::Qsa { n_tok: nt },
-                                    )
-                                };
-                                Some((
-                                    [
-                                        passo(PipeId::QsaMarcar, n_tok)?,
-                                        passo(PipeId::QsaNumerar, 1)?,
-                                        passo(PipeId::QsaCopiar, QSA_VAGAS / 2)?,
-                                        atencao_lista(PipeId::QsaAttnCache, (&u.k, &u.v, &u.vaga))?,
-                                    ],
-                                    u.bits.buffer,
-                                ))
-                            }
-                            _ => None,
-                        },
-                    })),
+                                        u.bits.buffer,
+                                    ))
+                                }
+                                _ => None,
+                            },
+                        }))
+                    }
                     _ => None,
                 };
                 plan.push(PlannedOp::Atencao {

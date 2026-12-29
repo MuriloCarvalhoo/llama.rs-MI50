@@ -1,0 +1,59 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_EXT_control_flow_attributes : require
+
+// A mesma nota do `qsa_score.comp`, para o bloco de prefill: lá cada lane relê a consulta da
+// memória a cada bloco do contexto, e com 800 mil posições isso levava 62 ms por camada (6% do
+// pico). Aqui a lane é uma consulta (16 tokens × 4 cabeças) e a guarda inteira em registrador,
+// em f16; a chave do bloco é uniforme na wave, então sai por SMEM uma vez para as 64 lanes.
+// Cada produto é um `v_fma_mix_f32`: entradas f16, soma em f32.
+
+layout(local_size_x = 64) in;
+const uint DIM = 128u;
+const uint N_HEAD = 4u;
+const uint BLOCOS_POR_WG = 128u;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { vec4 q[]; } qb;      // [n_tok][N_HEAD][DIM]
+layout(set = 0, binding = 1) readonly buffer CBuf { uvec4 c[]; } cb;     // f16: [blocos][DIM]
+layout(set = 0, binding = 2) writeonly buffer SBuf { uint s[]; } sb;     // [n_tok][passo]
+
+layout(push_constant) uniform PC {
+    uint total_len;
+    uint n_tok;
+} pc;
+
+void main() {
+    uint h = gl_SubgroupInvocationID & 3u;
+    uint t = gl_WorkGroupID.y * 16u + (gl_SubgroupInvocationID >> 2u);
+    bool ativo = t < pc.n_tok;
+    uint n_blocos = pc.total_len / 4u;
+    uint passo = (n_blocos + 1u) / 2u;
+    uint visiveis = (pc.total_len - (pc.n_tok - 1u) + t) / 4u;
+
+    uvec2 q[DIM / 4u];
+    [[unroll]] for (uint i = 0u; i < DIM / 4u; i++) {
+        vec4 v = ativo ? qb.q[(t * N_HEAD + h) * (DIM / 4u) + i] : vec4(0.0);
+        q[i] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    }
+
+    uint b0 = gl_WorkGroupID.x * BLOCOS_POR_WG;
+    for (uint b = b0; b < min(b0 + BLOCOS_POR_WG, n_blocos); b += 2u) {
+        vec2 nota;
+        [[unroll]] for (uint p = 0u; p < 2u; p++) {
+            float s = 0.0;
+            [[unroll]] for (uint i = 0u; i < DIM / 8u; i++) {
+                uvec4 c = cb.c[(b + p) * (DIM / 8u) + i];
+                uvec4 x = uvec4(q[2u * i], q[2u * i + 1u]);
+                [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                    vec2 k = unpackHalf2x16(c[j]);
+                    vec2 v = unpackHalf2x16(x[j]);
+                    s = fma(k.x, v.x, s);
+                    s = fma(k.y, v.y, s);
+                }
+            }
+            s = subgroupClusteredAdd(max(s, 0.0), 4u) * inversesqrt(float(DIM));
+            nota[p] = b + p < visiveis ? s : -1.0;
+        }
+        if (h == 0u && ativo) { sb.s[t * passo + (b >> 1u)] = packHalf2x16(nota); }
+    }
+}

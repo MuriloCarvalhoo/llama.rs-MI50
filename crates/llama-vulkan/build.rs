@@ -52,6 +52,7 @@ fn main() {
         ("ple_conv.comp", "PLE_CONV_SPV"),
         ("qsa_pool.comp", "QSA_POOL_SPV"),
         ("qsa_score.comp", "QSA_SCORE_SPV"),
+        ("qsa_score_bloco.comp", "QSA_SCORE_BLOCO_SPV"),
         ("qsa_topk.comp", "QSA_TOPK_SPV"),
         ("qsa_attn.comp", "QSA_ATTN_SPV"),
         ("qsa_uniao.comp", "QSA_UNIAO_SPV"),
