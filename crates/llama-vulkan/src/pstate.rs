@@ -21,7 +21,8 @@
 //! O prefill é limitado por compute, não por banda, e roda em `peak` qualquer que seja o modo
 //! (menos `auto`): o `standard` o deixava 17% mais lento.
 //!
-//! `LLAMA_RS_PSTATE`: `standard` (padrão), `peak`, ou `auto` para não mexer.
+//! `LLAMA_RS_PSTATE`: `peak` (padrão desde 2026-12-29, a pedido do usuário; com o undervolt de
+//! 2026-11-20 a card1 fica em até 96 °C nele), `standard`, ou `auto` para não mexer.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -56,8 +57,8 @@ fn ctx_ioctl(fd: &File, args: &mut CtxArgs) -> std::io::Result<()> {
 
 fn modo_do_ambiente() -> Option<u32> {
     match std::env::var("LLAMA_RS_PSTATE").as_deref() {
-        Err(_) | Ok("standard") => Some(PSTATE_STANDARD),
-        Ok("peak") => Some(PSTATE_PEAK),
+        Ok("standard") => Some(PSTATE_STANDARD),
+        Err(_) | Ok("peak") => Some(PSTATE_PEAK),
         Ok(_) => None,
     }
 }

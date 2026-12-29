@@ -77,10 +77,12 @@ impl PleTabela {
             if dim != cfg.dim_linha as u64 || !dim.is_multiple_of(bloco) || n_linhas < precisa {
                 return Err(erro(format!("[{dim}, {n_linhas}] não serve ao hash")));
             }
+            let bytes_linha = usize::try_from(dim / bloco * t.ggml_type.type_size())
+                .map_err(|e| erro(e.to_string()))?;
             return Ok(Self {
                 base: f.tensor_offset(t),
                 ty: t.ggml_type,
-                bytes_linha: (dim / bloco * t.ggml_type.type_size()) as usize,
+                bytes_linha,
                 n_linhas,
                 arquivo,
             });
@@ -141,7 +143,7 @@ mod tests {
     #[test]
     fn hash_por_ngrama_na_ordem_da_referencia() {
         let bi = (4u64 * 3) ^ (2 * 5);
-        let tri = bi ^ (1 * 7);
+        let tri = bi ^ 7;
         assert_eq!(
             cfg().linhas(&[1, 2, 4], 2),
             vec![bi % 11, bi % 13 + 100, tri % 17 + 200, tri % 19 + 300]
@@ -163,7 +165,10 @@ mod tests {
     fn partes_do_modelo() {
         let p = partes(Path::new("/m/x-Q4-00001-of-00002.gguf"));
         assert_eq!(p.len(), 2);
-        assert_eq!(p[1], Path::new("/m/x-Q4-00002-of-00002.gguf"));
+        assert_eq!(
+            p.last().map(PathBuf::as_path),
+            Some(Path::new("/m/x-Q4-00002-of-00002.gguf"))
+        );
         assert_eq!(partes(Path::new("/m/x.gguf")), [Path::new("/m/x.gguf")]);
     }
 }

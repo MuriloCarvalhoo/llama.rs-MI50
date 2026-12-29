@@ -64,7 +64,9 @@ histograma de clocks por GPU; o log tem uma linha por GPU e amostra. Sai com 3 q
 | `LLAMA_RS_GPU=N` | Força o índice da GPU, em vez da seleção automática por VRAM livre |
 | `LLAMA_RS_SPLIT=N` | Fixa a fronteira do layer-split na camada N, em vez da divisão automática (proporção do limite de potência das placas quando eles diferem e cabe na VRAM; senão, proporção da VRAM livre) |
 | `LLAMA_RS_P2P=0` | Passa a stream residual entre as GPUs pela RAM, em vez do DMA direto (ver [`hardware.md`](hardware.md)) |
-| `LLAMA_RS_PSTATE=standard\|peak\|auto` | Clock da GPU durante a geração (`pstate.rs`). `standard` (padrão) fixa núcleo em 1316 MHz e HBM em 1000; `peak` fixa o núcleo em 1700; com a junction em 102 °C qualquer modo desce um degrau (`peak` → `standard` → `min_sclk`) e sobe de volta abaixo de 95; `auto` deixa o DPM do driver |
+| `LLAMA_RS_PSTATE=standard\|peak\|auto` | Clock da GPU durante a geração (`pstate.rs`). `peak` (padrão) fixa o núcleo em 1700 MHz e a HBM em 1000; `standard` fixa o núcleo em 1316; com a junction em 102 °C qualquer modo desce um degrau (`peak` → `standard` → `min_sclk`) e sobe de volta abaixo de 95; `auto` deixa o DPM do driver |
+| `LLAMA_RS_ADIANTAR=0` | Com `--mtp` no layer-split, a primeira GPU deixa de adiantar a janela seguinte enquanto a segunda confere a atual |
+| `LLAMA_RS_QSA=0` | Qwen4: atenção densa em qualquer contexto, no lugar da esparsa acima de 2.051 posições. Só para comparar |
 | `LLAMA_RS_PROFILE=1` | Liga a coleta de timestamps de GPU |
 | `LLAMA_RS_ATTN16=0` | Volta a atenção de contexto longo ao `attention_split.comp` (uma posição do KV por wave) em vez do `attention_split16.comp` |
 | `LLAMA_RS_MTP_ATE=N` | Com `--mtp`, usa o passo de MTP só com o KV-cache abaixo da posição `N` (padrão `llama_model::MTP_ATE`); `0` usa em toda posição. Para medir o MTP em contexto fundo |
