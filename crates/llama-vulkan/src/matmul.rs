@@ -14,6 +14,8 @@ pub enum MatmulError {
     Pipeline(#[from] PipelineError),
     #[error("Vulkan: {0}")]
     Vulkan(#[from] vk::Result),
+    #[error("Modelo: {0}")]
+    Modelo(String),
     #[error(
         "{gpu}: só {livre_mib} MiB de VRAM livres depois da carga, abaixo da margem de \
          {margem_mib} MiB — libere VRAM (ex.: `ollama ps`) ou use um --ctx menor"
@@ -367,6 +369,8 @@ fn tipo_moe(ty: gguf::GgmlType) -> Result<u32, MatmulError> {
         gguf::GgmlType::IQ3_XXS => Ok(1),
         gguf::GgmlType::Q5_K => Ok(2),
         gguf::GgmlType::Q6_K => Ok(3),
+        gguf::GgmlType::Q4_K => Ok(4),
+        gguf::GgmlType::IQ4_XS => Ok(5),
         _ => Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT)),
     }
 }

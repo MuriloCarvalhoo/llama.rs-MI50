@@ -21,6 +21,8 @@ pub enum GgmlType {
     Q6_K,
     Q8_K,
     IQ3_XXS,
+    IQ4_NL,
+    IQ4_XS,
     Bf16,
     I8,
     I16,
@@ -46,14 +48,16 @@ impl GgmlType {
             | GgmlType::Q5_0
             | GgmlType::Q5_1
             | GgmlType::Q8_0
-            | GgmlType::Q8_1 => 32,
+            | GgmlType::Q8_1
+            | GgmlType::IQ4_NL => 32,
             GgmlType::Q2_K
             | GgmlType::Q3_K
             | GgmlType::Q4_K
             | GgmlType::Q5_K
             | GgmlType::Q6_K
             | GgmlType::Q8_K
-            | GgmlType::IQ3_XXS => 256,
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ4_XS => 256,
         }
     }
 
@@ -77,6 +81,8 @@ impl GgmlType {
             GgmlType::Q6_K => 210,
             GgmlType::Q8_K => 292,
             GgmlType::IQ3_XXS => 98,
+            GgmlType::IQ4_NL => 18,
+            GgmlType::IQ4_XS => 136,
         }
     }
 }
@@ -100,6 +106,8 @@ impl TryFrom<u32> for GgmlType {
             14 => GgmlType::Q6_K,
             15 => GgmlType::Q8_K,
             18 => GgmlType::IQ3_XXS,
+            20 => GgmlType::IQ4_NL,
+            23 => GgmlType::IQ4_XS,
             24 => GgmlType::I8,
             25 => GgmlType::I16,
             26 => GgmlType::I32,
@@ -230,6 +238,26 @@ impl MetadataValue {
         }
     }
 
+    /// Array de inteiros não negativos, qualquer que seja a largura gravada no arquivo.
+    pub fn as_u64_array(&self, key: &str) -> Result<Vec<u64>, GgufError> {
+        let erro = || GgufError::WrongType {
+            key: key.into(),
+            expected: "inteiro[]",
+        };
+        let sinal = |v: i64| u64::try_from(v).map_err(|_| erro());
+        match self {
+            MetadataValue::Array(MetadataArray::U64(v)) => Ok(v.clone()),
+            MetadataValue::Array(MetadataArray::U32(v)) => {
+                Ok(v.iter().map(|&x| u64::from(x)).collect())
+            }
+            MetadataValue::Array(MetadataArray::I64(v)) => v.iter().map(|&x| sinal(x)).collect(),
+            MetadataValue::Array(MetadataArray::I32(v)) => {
+                v.iter().map(|&x| sinal(i64::from(x))).collect()
+            }
+            _ => Err(erro()),
+        }
+    }
+
     pub fn array_len(&self) -> Option<usize> {
         match self {
             MetadataValue::Array(a) => Some(a.len()),
@@ -314,6 +342,8 @@ mod tests {
             (13, 256, 176),
             (14, 256, 210),
             (15, 256, 292),
+            (20, 32, 18),
+            (23, 256, 136),
             (24, 1, 1),
             (25, 1, 2),
             (26, 1, 4),

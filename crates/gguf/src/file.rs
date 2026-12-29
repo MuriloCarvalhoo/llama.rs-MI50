@@ -43,6 +43,11 @@ impl GgufFile {
             .ok_or_else(|| GgufError::MissingKey(key.into()))
     }
 
+    /// Onde os dados de `t` começam no arquivo — para ler por `pread` sem mapear tudo.
+    pub fn tensor_offset(&self, t: &TensorInfo) -> u64 {
+        self.data_offset as u64 + t.offset
+    }
+
     /// Bytes raw de um tensor (sem dequant). Slice sobre a seção de dados.
     pub fn tensor_data<'a>(&self, bytes: &'a [u8], t: &TensorInfo) -> Result<&'a [u8], GgufError> {
         let mut n_elements: u64 = 1;

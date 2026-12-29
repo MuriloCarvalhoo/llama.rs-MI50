@@ -1,0 +1,56 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+
+// Camada de n-gramas (PLE) do Qwen4, passo 2: a convolução causal dilatada e a soma na stream.
+//
+//   n[t]  = v[t] * g[t] * c[t] * wn                       (valor com gate, normalizado)
+//   y[t]  = sum_k w[k] * n[t - (K-1-k) * DIL]
+//   x[t] += v[t] * g[t] + silu(y[t])
+//
+// Uma lane por canal, com os HIST passos anteriores em registrador durante o bloco inteiro
+// (como o `dn_conv.comp`); `hist` guarda [canal][HIST], o mais antigo primeiro.
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint K = 4u;
+layout(constant_id = 1) const uint DIL = 3u;
+const uint HIST = (K - 1u) * DIL;
+
+layout(set = 0, binding = 0) buffer HBuf { float h[]; } hb;              // inout
+layout(set = 0, binding = 1) readonly buffer VBuf { float v[]; } vb;     // [n_tok][dim]
+layout(set = 0, binding = 2) readonly buffer EBuf { vec2 e[]; } eb;      // [n_tok][n_hc]
+layout(set = 0, binding = 3) readonly buffer WnBuf { float w[]; } wnb;   // [n_hc][dim]
+layout(set = 0, binding = 4) readonly buffer WBuf { float w[]; } wb;     // [canais][K]
+layout(set = 0, binding = 5) buffer XBuf { float x[]; } xb;              // inout [n_tok][canais]
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint n_hc;
+    uint n_tok;
+} pc;
+
+void main() {
+    uint canais = pc.dim * pc.n_hc;
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= canais) { return; }
+    uint s = c / pc.dim;
+    uint d = c % pc.dim;
+
+    float h[HIST];
+    [[unroll]] for (uint j = 0u; j < HIST; j++) { h[j] = hb.h[c * HIST + j]; }
+    float w[K];
+    [[unroll]] for (uint k = 0u; k < K; k++) { w[k] = wb.w[c * K + k]; }
+    float wn = wnb.w[c];
+
+    for (uint t = 0u; t < pc.n_tok; t++) {
+        vec2 e = eb.e[t * pc.n_hc + s];
+        float vg = vb.v[t * pc.dim + d] * e.x;
+        float atual = vg * e.y * wn;
+        float y = w[K - 1u] * atual;
+        // O passo t - (K-1-k)*DIL está em h[k * DIL].
+        [[unroll]] for (uint k = 0u; k + 1u < K; k++) { y += w[k] * h[k * DIL]; }
+        xb.x[t * canais + c] += vg + y / (1.0 + exp(-y));
+        [[unroll]] for (uint j = 0u; j + 1u < HIST; j++) { h[j] = h[j + 1u]; }
+        h[HIST - 1u] = atual;
+    }
+    [[unroll]] for (uint j = 0u; j < HIST; j++) { hb.h[c * HIST + j] = h[j]; }
+}

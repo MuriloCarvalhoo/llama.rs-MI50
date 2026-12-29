@@ -56,6 +56,9 @@ pub(crate) enum Pretok {
     Qwen2,
     /// Qwen3.5 (`pre = "qwen35"`): a marca combinante fica na run da letra.
     Qwen35,
+    /// Qwen4: os mesmos pedaços do Qwen3.5, mas um pedaço que já é um token inteiro sai
+    /// direto, sem passar pelos merges (`ignore_merges` do llama.cpp).
+    Qwen4,
 }
 
 impl Pretok {
@@ -64,6 +67,7 @@ impl Pretok {
     pub(crate) fn from_pre(pre: &str) -> Pretok {
         match pre {
             "qwen35" => Pretok::Qwen35,
+            "qwen4" => Pretok::Qwen4,
             _ => Pretok::Qwen2,
         }
     }
@@ -88,7 +92,7 @@ fn pretok_re(pre: Pretok) -> &'static Regex {
         // Mesma alternação, com as duas divergências do qwen35 (llama-vocab.cpp:382-388):
         // a run de letras vira [\p{L}\p{M}]+ e a de não-letras passa a excluir \p{M} —
         // a marca combinante acompanha a letra, não a pontuação que veio antes.
-        Pretok::Qwen35 => QWEN35.get_or_init(|| {
+        Pretok::Qwen35 | Pretok::Qwen4 => QWEN35.get_or_init(|| {
             Regex::new(
                 r"(?:'[sStTdDmM]|'re|'RE|'ve|'VE|'ll|'LL)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+",
             )
@@ -148,6 +152,16 @@ pub(crate) fn tokenize_bpe(
                 vocab.text_to_token(s)
             })
             .collect();
+        if vocab.pre == Pretok::Qwen4 {
+            let inteiro: String = piece_str
+                .bytes()
+                .filter_map(|b| bt.get(usize::from(b)))
+                .collect();
+            if let Some(id) = vocab.text_to_token(&inteiro) {
+                output.push(id);
+                continue;
+            }
+        }
 
         // Loop de merge: encontra o par de menor rank e funde.
         let mut merge_buf = String::with_capacity(32);

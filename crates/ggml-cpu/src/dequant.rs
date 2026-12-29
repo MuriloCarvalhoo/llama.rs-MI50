@@ -6,11 +6,14 @@ use gguf::GgmlType;
 use crate::error::DequantError;
 
 /// Converte `bytes` brutos de um tensor para `Vec<f32>`.
-/// Suporta F32, F16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K e IQ3_XXS.
+/// Suporta F32, F16, BF16, Q8_0, Q4_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ4_NL e IQ4_XS.
 pub fn dequant_to_f32(bytes: &[u8], ty: GgmlType) -> Result<Vec<f32>, DequantError> {
     match ty {
         GgmlType::F32 => dequant_f32(bytes),
         GgmlType::F16 => dequant_f16(bytes),
+        GgmlType::Bf16 => dequant_bf16(bytes),
+        GgmlType::IQ4_NL => dequant_iq4_nl(bytes),
+        GgmlType::IQ4_XS => dequant_iq4_xs(bytes),
         GgmlType::Q8_0 => dequant_q8_0(bytes),
         GgmlType::Q4_0 => dequant_q4_0(bytes),
         GgmlType::Q3_K => dequant_q3_k(bytes),
@@ -55,6 +58,76 @@ fn dequant_f16(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
             half::f16::from_bits(bits).to_f32()
         })
         .collect())
+}
+
+/// BF16 é a metade alta de um f32.
+fn dequant_bf16(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(DequantError::BadSize {
+            ty: "BF16",
+            block_bytes: 2,
+            got: bytes.len(),
+        });
+    }
+    let (pares, _) = bytes.as_chunks::<2>();
+    Ok(pares
+        .iter()
+        .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
+        .collect())
+}
+
+/// `kvalues_iq4nl` de `ggml-common.h`.
+const IQ4_NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+/// 16 bytes: o nibble baixo do byte `j` é o elemento `j`, o alto é o `j + 16`.
+fn iq4_32(qs: &[u8], d: f32, out: &mut Vec<f32>) {
+    let valor = |n: u8| d * f32::from(IQ4_NL[usize::from(n)]);
+    out.extend(qs.iter().map(|&q| valor(q & 0xF)));
+    out.extend(qs.iter().map(|&q| valor(q >> 4)));
+}
+
+fn dequant_iq4_nl(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
+    const BLOCK: usize = 18; // d (f16) + 16 bytes de nibbles
+    let (blocos, resto) = bytes.as_chunks::<BLOCK>();
+    if !resto.is_empty() {
+        return Err(DequantError::BadSize {
+            ty: "IQ4_NL",
+            block_bytes: BLOCK,
+            got: bytes.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(blocos.len() * 32);
+    for b in blocos {
+        let d = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+        iq4_32(&b[2..], d, &mut out);
+    }
+    Ok(out)
+}
+
+fn dequant_iq4_xs(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {
+    const BLOCK: usize = 136; // d (f16) + scales_h (u16) + scales_l[4] + qs[128]
+    let (blocos, resto) = bytes.as_chunks::<BLOCK>();
+    if !resto.is_empty() {
+        return Err(DequantError::BadSize {
+            ty: "IQ4_XS",
+            block_bytes: BLOCK,
+            got: bytes.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(blocos.len() * 256);
+    for b in blocos {
+        let d = half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+        let alto = u16::from_le_bytes([b[2], b[3]]);
+        for ib in 0..8 {
+            let lo = (b[4 + ib / 2] >> (4 * (ib % 2))) & 0xF;
+            let hi = ((alto >> (2 * ib)) & 3) as u8;
+            let escala = f32::from(lo | (hi << 4)) - 32.0;
+            iq4_32(&b[8 + ib * 16..24 + ib * 16], d * escala, &mut out);
+        }
+    }
+    Ok(out)
 }
 
 fn dequant_q8_0(bytes: &[u8]) -> Result<Vec<f32>, DequantError> {

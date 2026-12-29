@@ -1,0 +1,55 @@
+#version 450
+
+// Hyper-connections, passo 2: norma por stream e quantização em int8 dos `n_hc * dim` valores,
+// para o `down` da mistura. Uma lane por bloco de 32, como o `norm_p2.comp`; o valor em f32
+// não é escrito porque o `hc_mix.comp` o refaz de `x`, `w` e das parciais.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float x[]; } xb;
+layout(set = 0, binding = 1) readonly buffer WBuf { float w[]; } wb;   // [n_hc][dim]
+layout(set = 0, binding = 2) readonly buffer PBuf { float p[]; } pb;
+layout(set = 0, binding = 3) writeonly buffer XqBuf { int xq[]; } xqb;
+layout(set = 0, binding = 4) writeonly buffer XdBuf { float xd[]; } xdb;
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint n_hc;
+    uint n_parciais;   // por token (todos os streams)
+    float eps;
+} pc;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint largo = pc.dim * pc.n_hc;
+    uint n_blk = largo / 32u;
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= n_blk) { return; }
+
+    uint por_stream = pc.n_parciais / pc.n_hc;
+    uint s = b * 32u / pc.dim;
+    float total = 0.0;
+    for (uint k = 0u; k < por_stream; k++) {
+        total += pb.p[t * pc.n_parciais + s * por_stream + k];
+    }
+    float escala = inversesqrt(total / float(pc.dim) + pc.eps);
+
+    uint base = t * largo + b * 32u;
+    uint wbase = b * 32u;
+    float amax = 0.0;
+    for (uint k = 0u; k < 32u; k++) {
+        amax = max(amax, abs(xb.x[base + k] * wb.w[wbase + k]));
+    }
+    float d_x = amax * escala / 127.0;
+    float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+    xdb.xd[t * n_blk + b] = d_x;
+    for (uint g = 0u; g < 8u; g++) {
+        int packed = 0;
+        for (uint j = 0u; j < 4u; j++) {
+            uint d = g * 4u + j;
+            int q = clamp(int(round(xb.x[base + d] * wb.w[wbase + d] * inv)), -127, 127);
+            packed |= (q & 0xff) << (8u * j);
+        }
+        xqb.xq[(t * n_blk + b) * 8u + g] = packed;
+    }
+}

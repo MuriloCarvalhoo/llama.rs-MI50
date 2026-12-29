@@ -25,20 +25,22 @@ mod model;
 mod mtp;
 mod ops;
 pub mod perfil_carga;
+mod ple;
 mod sessao;
 mod weights;
 
-pub use config::{DeltaNetConfig, LlamaConfig, MoeConfig};
+pub use config::{DeltaNetConfig, IndexerConfig, LlamaConfig, MoeConfig, PleConfig, Qwen4Config};
 pub use error::ModelError;
 #[cfg(feature = "gpu")]
 pub use gpu::{
     AuxLayer, GpuAuxWeights, GpuLayerRaw, GpuMatmul, GpuRawWeights, GpuResidentDecode,
-    HIDDEN_CABECA, MTP_ATE, MixerRaw, MoeRaw, MtpAux, MtpRaw, PassoMtp, QTensor, TokenEmbd,
-    VERIFY_TOK, gerar_streaming_residente, mtp_compensa,
+    HIDDEN_CABECA, HcRaw, IndexerAux, MTP_ATE, MixerRaw, MoeRaw, MtpAux, MtpRaw, PassoMtp, PleAux,
+    QTensor, TokenEmbd, VERIFY_TOK, gerar_streaming_residente, mtp_compensa,
 };
 pub use model::Model;
 #[cfg(feature = "gpu")]
 pub use mtp::MtpHead;
+pub use ple::PleTabela;
 #[cfg(feature = "gpu")]
 pub use sessao::Sessao;
 pub use sessao::{Reuso, planejar_reuso};

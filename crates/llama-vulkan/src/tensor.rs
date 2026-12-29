@@ -418,6 +418,7 @@ pub(crate) fn layout_de(ty: gguf::GgmlType) -> Option<(usize, usize)> {
         gguf::GgmlType::Q4_K => Some((144, 144)),
         gguf::GgmlType::Q3_K => Some((110, 112)),
         gguf::GgmlType::IQ3_XXS => Some((98, 112)),
+        gguf::GgmlType::IQ4_XS => Some((136, 136)),
         _ => None,
     }
 }

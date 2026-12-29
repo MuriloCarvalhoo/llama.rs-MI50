@@ -1,0 +1,44 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Camada de n-gramas (PLE) do Qwen4, passo 1: o gate de cada stream e a escala da norma do
+// valor com gate. Um workgroup por (stream, token), uma redução.
+//
+//   s = <rmsnorm(key) * wk, rmsnorm(x) * wq> / sqrt(dim)
+//   g = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))
+//   c = rsqrt(mean((v * g)^2) + eps)
+//   e[t][stream] = (g, c)
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer KBuf { float k[]; } kb;     // [n_tok][n_hc][dim]
+layout(set = 0, binding = 1) readonly buffer VBuf { float v[]; } vb;     // [n_tok][dim]
+layout(set = 0, binding = 2) readonly buffer XBuf { float x[]; } xb;     // [n_tok][n_hc][dim]
+layout(set = 0, binding = 3) readonly buffer WkBuf { float w[]; } wkb;   // [n_hc][dim]
+layout(set = 0, binding = 4) readonly buffer WqBuf { float w[]; } wqb;   // [n_hc][dim]
+layout(set = 0, binding = 5) writeonly buffer EBuf { vec2 e[]; } eb;     // [n_tok][n_hc]
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint n_hc;
+    float eps;
+} pc;
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint off = (t * pc.n_hc + s) * pc.dim;
+    vec4 a = vec4(0.0);   // k², x², (k wk)(x wq), v²
+    for (uint i = gl_LocalInvocationID.x; i < pc.dim; i += 64u) {
+        float k = kb.k[off + i];
+        float x = xb.x[off + i];
+        float v = vb.v[t * pc.dim + i];
+        a += vec4(k * k, x * x, k * wkb.w[s * pc.dim + i] * x * wqb.w[s * pc.dim + i], v * v);
+    }
+    a = subgroupAdd(a);
+    if (gl_LocalInvocationID.x != 0u) { return; }
+    float n = float(pc.dim);
+    float prod = a.z * inversesqrt(a.x / n + pc.eps) * inversesqrt(a.y / n + pc.eps) / sqrt(n);
+    float g = 1.0 / (1.0 + exp(-sign(prod) * sqrt(max(abs(prod), 1e-6))));
+    eb.e[t * pc.n_hc + s] = vec2(g, inversesqrt(a.w * g * g / n + pc.eps));
+}

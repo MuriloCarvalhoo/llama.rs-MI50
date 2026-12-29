@@ -1,0 +1,43 @@
+#version 450
+
+// Hyper-connections, passo 3: `silu(lo / n_hc)` das `posto` primeiras saídas do `down`, já
+// quantizado para o `up`. As `n_hc` últimas (o peso de volta a cada stream) ficam em `lo`,
+// que o `hc_norm.comp` lê na soma do residual.
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer LBuf { float l[]; } lb;   // [n_tok][passo]
+layout(set = 0, binding = 1) writeonly buffer XqBuf { int xq[]; } xqb;
+layout(set = 0, binding = 2) writeonly buffer XdBuf { float xd[]; } xdb;
+
+layout(push_constant) uniform PC {
+    uint posto;
+    uint passo;
+    uint n_hc;
+    uint n_tok;
+} pc;
+
+float valor(uint i) {
+    float v = lb.l[i] / float(pc.n_hc);
+    return v / (1.0 + exp(-v));
+}
+
+void main() {
+    uint n_blk = pc.posto / 32u;
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= n_blk * pc.n_tok) { return; }
+    uint base = (b / n_blk) * pc.passo + (b % n_blk) * 32u;
+    float amax = 0.0;
+    for (uint k = 0u; k < 32u; k++) { amax = max(amax, abs(valor(base + k))); }
+    float d_x = amax / 127.0;
+    float inv = d_x > 0.0 ? 1.0 / d_x : 0.0;
+    xdb.xd[b] = d_x;
+    for (uint g = 0u; g < 8u; g++) {
+        int packed = 0;
+        for (uint j = 0u; j < 4u; j++) {
+            int q = clamp(int(round(valor(base + g * 4u + j) * inv)), -127, 127);
+            packed |= (q & 0xff) << (8u * j);
+        }
+        xqb.xq[b * 8u + g] = packed;
+    }
+}

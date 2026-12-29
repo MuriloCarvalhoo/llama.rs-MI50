@@ -64,7 +64,12 @@ fn teacher_forcing_contra_o_llama_cpp() {
     let mut cfg = llama_model::LlamaConfig::from_gguf(&f).unwrap();
     cfg.ctx = (prompt.len() + forcados.len() + 256).next_multiple_of(256);
     let raw = llama_model::GpuRawWeights::from_gguf(&f, &bytes, &cfg).unwrap();
-    let aux = llama_model::GpuAuxWeights::from_gguf(&f, &bytes, &cfg).unwrap();
+    let mut aux = llama_model::GpuAuxWeights::from_gguf(&f, &bytes, &cfg).unwrap();
+    if let Some(q) = &cfg.qwen4 {
+        let modelo = var("TF_MODELO");
+        aux.ple_tabela =
+            Some(llama_model::PleTabela::abrir(std::path::Path::new(&modelo), &q.ple).unwrap());
+    }
     let ctx = llama_vulkan::VulkanContext::new().unwrap();
     let gpu = llama_vulkan::LayerSplitForward::new(&ctx, &cfg, &raw, &aux).unwrap();
 

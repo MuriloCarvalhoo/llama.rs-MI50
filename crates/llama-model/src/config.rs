@@ -57,6 +57,93 @@ pub struct MoeConfig {
     pub n_ff_exp: usize,
 }
 
+/// O que o Qwen4 (`qwen4exp`) tem além do híbrido MoE. Referência: `qwen4exp.cpp` do llama.cpp.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4Config {
+    /// Streams residuais em paralelo (hyper-connections): a stream passa a ter `n_hc * n_embd`.
+    pub n_hc: usize,
+    /// Posto das projeções que geram o gate da mistura.
+    pub hc_rank: usize,
+    pub indexer: IndexerConfig,
+    pub ple: PleConfig,
+}
+
+/// Indexer da atenção esparsa: pontua blocos de `pool` posições e a atenção lê só os
+/// `top_k / pool` melhores, mais a cauda que ainda não fechou um bloco.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexerConfig {
+    pub n_head: usize,
+    pub dim: usize,
+    pub top_k: usize,
+    pub pool: usize,
+}
+
+/// Embedding de n-gramas (PLE): cada token soma, na camada `camada`, um vetor montado com
+/// `linhas_por_token` linhas de uma tabela em disco, escolhidas por hash dos últimos tokens.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PleConfig {
+    pub camada: usize,
+    pub ngrama: usize,
+    pub por_ngrama: usize,
+    pub kernel: usize,
+    pub eos: u32,
+    pub dim_linha: usize,
+    pub multiplicadores: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub vocabs: Vec<u64>,
+}
+
+impl PleConfig {
+    #[must_use]
+    pub fn linhas_por_token(&self) -> usize {
+        (self.ngrama - 1) * self.por_ngrama
+    }
+
+    /// Passos anteriores que a convolução dilatada lê: `(kernel - 1) * ngrama`.
+    #[must_use]
+    pub fn historico(&self) -> usize {
+        (self.kernel - 1) * self.ngrama
+    }
+
+    /// Linhas da tabela para o token na posição `pos` de `tokens` (a sequência desde o 0).
+    ///
+    /// Um EOS entre os anteriores — ou o começo da sequência — apaga o que vem antes dele; o
+    /// EOS do próprio token não corta o contexto dele. Mesma conta do
+    /// `llm_graph_input_qwen4exp_ple::set_input`.
+    #[must_use]
+    pub fn linhas(&self, tokens: &[u32], pos: usize) -> Vec<u64> {
+        let mut cortou = false;
+        let ctx: Vec<u64> = (0..self.ngrama)
+            .map(|s| {
+                let t = pos.checked_sub(s).and_then(|p| tokens.get(p)).copied();
+                if s > 0 {
+                    cortou = cortou || t.is_none_or(|t| t == self.eos);
+                }
+                u64::from(if cortou {
+                    self.eos
+                } else {
+                    t.unwrap_or(self.eos)
+                })
+            })
+            .collect();
+        let mut misto = 0u64;
+        let mut out = Vec::with_capacity(self.linhas_por_token());
+        let mut cabecas = self.vocabs.iter().zip(&self.offsets);
+        for (n, (t, m)) in ctx.iter().zip(&self.multiplicadores).enumerate() {
+            misto ^= t.wrapping_mul(*m);
+            if n > 0 {
+                out.extend(
+                    cabecas
+                        .by_ref()
+                        .take(self.por_ngrama)
+                        .map(|(v, o)| misto % v + o),
+                );
+            }
+        }
+        out
+    }
+}
+
 /// Hiperparâmetros do modelo Llama necessários ao forward f32.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LlamaConfig {
@@ -81,6 +168,8 @@ pub struct LlamaConfig {
     pub delta_net: Option<DeltaNetConfig>,
     /// `Some` no MoE (`qwen35moe`); aí `n_ff` é o FFN do expert compartilhado.
     pub moe: Option<MoeConfig>,
+    /// `Some` no Qwen4.
+    pub qwen4: Option<Qwen4Config>,
     /// Blocos MTP/NextN empilhados depois das `n_layer` camadas. Carregados pelo
     /// llama.cpp para speculative decoding e **ignorados** aqui: não participam do
     /// forward normal.
@@ -176,6 +265,52 @@ impl LlamaConfig {
         } else {
             None
         };
+        let qwen4 = if arch == "qwen4exp" {
+            let lista =
+                |s: &str| -> Result<Vec<u64>, ModelError> { Ok(f.get(&p(s))?.as_u64_array(s)?) };
+            let escalar = |s: &str| -> Result<usize, ModelError> {
+                let v = lista(s)?.into_iter().max().unwrap_or(0);
+                usize::try_from(v).map_err(|_| ModelError::Overflow)
+            };
+            let q = Qwen4Config {
+                n_hc: u(&p("hyper_connection.count"))?,
+                hc_rank: u(&p("hyper_connection.low_rank"))?,
+                indexer: IndexerConfig {
+                    n_head: u(&p("attention.indexer.head_count"))?,
+                    dim: u(&p("attention.indexer.key_length"))?,
+                    top_k: u(&p("attention.indexer.top_k"))?,
+                    pool: escalar("attention.compress_ratios")?,
+                },
+                ple: PleConfig {
+                    camada: escalar("ple.layers")?,
+                    ngrama: u(&p("ple.ngram_size"))?,
+                    por_ngrama: u(&p("ple.heads_per_ngram"))?,
+                    kernel: u(&p("ple.conv_kernel"))?,
+                    eos: f.get(&p("ple.eos_token_id"))?.as_u32("ple.eos")?,
+                    dim_linha: u(&p("embedding_length_per_layer_input"))?,
+                    multiplicadores: lista("ple.layer_multipliers")?,
+                    offsets: lista("ple.head_offsets")?,
+                    vocabs: lista("ple.head_vocab_sizes")?,
+                },
+            };
+            let ple = &q.ple;
+            if ple.ngrama < 2
+                || ple.kernel == 0
+                || q.indexer.pool == 0
+                || ple.multiplicadores.len() < ple.ngrama
+                || ple.offsets.len() < ple.linhas_por_token()
+                || ple.vocabs.len() < ple.linhas_por_token()
+                || ple.vocabs.contains(&0)
+                || ple.linhas_por_token() * ple.dim_linha != n_embd
+            {
+                return Err(ModelError::Config(
+                    "metadados do qwen4exp inconsistentes".into(),
+                ));
+            }
+            Some(q)
+        } else {
+            None
+        };
         // No MoE o FFN denso que sobra é o do expert compartilhado.
         let n_ff = if moe.is_some() && !f.metadata.contains_key(&p("feed_forward_length")) {
             u(&p("expert_shared_feed_forward_length"))?
@@ -203,17 +338,22 @@ impl LlamaConfig {
             head_dim,
             n_ff,
             rope_dim,
-            rope_neox: matches!(arch.as_str(), "qwen2" | "qwen35" | "qwen35moe"),
+            rope_neox: matches!(arch.as_str(), "qwen2" | "qwen35" | "qwen35moe" | "qwen4exp"),
             rms_eps: f
                 .get(&p("attention.layer_norm_rms_epsilon"))?
                 .as_f32("rms")?,
             freq_base,
             vocab,
             ctx: u(&p("context_length"))?,
-            bos_id: f.get("tokenizer.ggml.bos_token_id")?.as_u32("bos")?,
+            // O Qwen4 não traz BOS e nunca o usa (`add_bos_token` é falso).
+            bos_id: f
+                .get("tokenizer.ggml.bos_token_id")
+                .or_else(|_| f.get("tokenizer.ggml.eos_token_id"))?
+                .as_u32("bos")?,
             eos_id: f.get("tokenizer.ggml.eos_token_id")?.as_u32("eos")?,
             delta_net,
             moe,
+            qwen4,
             n_layer_nextn,
             add_bos,
         })

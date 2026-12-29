@@ -111,7 +111,10 @@ fn run_hibrido(
     let sampler = choose_sampler(args);
     let mut rng = SmallRng::seed_from_u64(args.seed);
     let raw = llama_model::GpuRawWeights::from_gguf(f, bytes, &cfg)?;
-    let aux = llama_model::GpuAuxWeights::from_gguf(f, bytes, &cfg)?;
+    let mut aux = llama_model::GpuAuxWeights::from_gguf(f, bytes, &cfg)?;
+    if let Some(q) = &cfg.qwen4 {
+        aux.ple_tabela = Some(llama_model::PleTabela::abrir(&args.model, &q.ple)?);
+    }
 
     let ctx = VulkanContext::new()?;
     let n_gpus = ctx.amd_compute_devices().len();

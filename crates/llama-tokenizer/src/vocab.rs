@@ -107,7 +107,11 @@ impl Vocab {
             });
         }
 
-        let bos_id = f.get("tokenizer.ggml.bos_token_id")?.as_u32("bos")?;
+        // O Qwen4 não traz BOS (`add_bos_token` é falso): o EOS ocupa o lugar e nunca é usado.
+        let bos_id = f
+            .get("tokenizer.ggml.bos_token_id")
+            .or_else(|_| f.get("tokenizer.ggml.eos_token_id"))?
+            .as_u32("bos")?;
         let eos_id = f.get("tokenizer.ggml.eos_token_id")?.as_u32("eos")?;
         // unk_id ausente em Qwen2 — default 0
         let unk_id = match f.metadata.get("tokenizer.ggml.unknown_token_id") {

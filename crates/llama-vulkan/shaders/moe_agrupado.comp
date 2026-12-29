@@ -21,7 +21,7 @@
 // `xd * (s0 * dot(w[0..4], xa) + s1 * dot(w[4..8], xb))`.
 
 layout(local_size_x = 256) in;
-layout(constant_id = 0) const uint TIPO = 0u;   // 0 = Q3_K, 1 = IQ3_XXS, 2 = Q5_K, 3 = Q6_K
+layout(constant_id = 0) const uint TIPO = 0u;   // 0 = Q3_K, 1 = IQ3_XXS, 2 = Q5_K, 3 = Q6_K, 4 = Q4_K, 5 = IQ4_XS
 const uint UVEC4_PER_SB = 7u;
 const uint MAXC = 16u;            // colunas por tile — o `MOE_BN` do host
 
@@ -109,22 +109,39 @@ void escala_min_q5(uvec4 hdr, uint j, out uint sc, out uint m) {
     }
 }
 
-// Q5_K e Q6_K: os 32 int8 do sub-bloco `j` do superbloco `isb` (índice global,
+// `kvalues_iq4nl` de `ggml-common.h`. No IQ4_XS (TIPO 5) `grade` guarda **pares** de valores,
+// indexados por dois nibbles: 2 leituras da LDS por 4 pesos, em vez de 4.
+const int IQ4_NL[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+uint par_iq4(uint i) {
+    return (uint(IQ4_NL[i & 15u]) & 0xFFu) | ((uint(IQ4_NL[i >> 4u]) & 0xFFu) << 8u);
+}
+
+// 4 nibbles, um por byte, viram 4 int8.
+uint iq4(uint nib) {
+    uint p = nib | (nib >> 4u);
+    return grade[p & 0xFFu] | (grade[(p >> 16u) & 0xFFu] << 16u);
+}
+
+// Q4_K, Q5_K, Q6_K e IQ4_XS: os 32 int8 do sub-bloco `j` do superbloco `isb` (índice global,
 // `(expert * n_out + linha) * n_sb + sb`) e as escalas das metades de 16. O sub-bloco vale
-// `s0 * dot(w[0..4], xa) + s1 * dot(w[4..8], xb) - mn * soma(x)`; `mn` só não é zero no Q5_K.
+// `s0 * dot(w[0..4], xa) + s1 * dot(w[4..8], xb) - mn * soma(x)`; `mn` só não é zero no Q4_K e no Q5_K.
 // Mesma ordem de elementos de `q5_k_matvec.comp` e `q6_k_matvec.comp`.
 void desempacotar_k(uint isb, uint j, out int w[8], out float s0, out float s1, out float mn) {
-    if (TIPO == 2u) {
-        uint b4 = isb * 11u;
+    if (TIPO == 2u || TIPO == 4u) {
+        // O Q4_K (144 B = 9 uvec4) é o Q5_K sem o bit alto (`qh`, 32 B).
+        bool q5 = TIPO == 2u;
+        uint b4 = isb * (q5 ? 11u : 9u);
+        uint b_qs = b4 + (q5 ? 3u : 1u) + (j >> 1u) * 2u;
         uvec4 hdr = weight_buf.w4[b4];
         vec2 dm = unpackHalf2x16(hdr.x);
         uint sc;
         uint m;
         escala_min_q5(hdr, j, sc, m);
-        uvec4 qh0 = weight_buf.w4[b4 + 1u];
-        uvec4 qh1 = weight_buf.w4[b4 + 2u];
-        uvec4 qs0 = weight_buf.w4[b4 + 3u + (j >> 1u) * 2u];
-        uvec4 qs1 = weight_buf.w4[b4 + 4u + (j >> 1u) * 2u];
+        uvec4 qh0 = q5 ? weight_buf.w4[b4 + 1u] : uvec4(0u);
+        uvec4 qh1 = q5 ? weight_buf.w4[b4 + 2u] : uvec4(0u);
+        uvec4 qs0 = weight_buf.w4[b_qs];
+        uvec4 qs1 = weight_buf.w4[b_qs + 1u];
         uint sh = 4u * (j & 1u);
         for (uint k = 0u; k < 4u; k++) {
             w[k] = int(((palavra(qs0, k) >> sh) & 0x0F0F0F0Fu)
@@ -135,6 +152,20 @@ void desempacotar_k(uint isb, uint j, out int w[8], out float s0, out float s1, 
         s0 = dm.x * float(sc);
         s1 = s0;
         mn = dm.y * float(m);
+    } else if (TIPO == 5u) {
+        // IQ4_XS cru, 136 B = 34 uints: d (f16) | scales_h, scales_l, qs. O nibble baixo do
+        // byte `i` do sub-bloco é o elemento `i`, o alto é o `i + 16`.
+        uint bu = isb * 34u;
+        uint cab = weight_u.w[bu];
+        uint ls = ((weight_u.w[bu + 1u] >> (4u * j)) & 0xFu) | (((cab >> (16u + 2u * j)) & 3u) << 4u);
+        for (uint k = 0u; k < 4u; k++) {
+            uint q = weight_u.w[bu + 2u + j * 4u + k];
+            w[k] = int(iq4(q & 0x0F0F0F0Fu));
+            w[k + 4u] = int(iq4((q >> 4u) & 0x0F0F0F0Fu));
+        }
+        s0 = unpackHalf2x16(cab).x * (float(ls) - 32.0);
+        s1 = s0;
+        mn = 0.0;
     } else {
         // Metade de 128 elementos `j / 4`, quarto `j % 4`: ql escolhe o nibble, qh o par
         // de bits — o laço `l`, `l + 32`, `l + 64`, `l + 96` do ggml.
@@ -221,6 +252,8 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     if (TIPO == 1u) {
         grade[tid] = IQ3XXS_GRID[tid];
+    } else if (TIPO == 5u) {
+        grade[tid] = par_iq4(tid);
     }
     uint tile = gl_WorkGroupID.y;
     if (tile >= mapa.m[0]) { return; }
@@ -277,7 +310,7 @@ void main() {
                 d1 = dotPacked4x8AccSatEXT(w[6], xb.z, d1);
                 d1 = dotPacked4x8AccSatEXT(w[7], xb.w, d1);
                 float t = s0 * float(d0) + s1 * float(d1);
-                if (TIPO == 2u) {
+                if (TIPO == 2u || TIPO == 4u) {
                     int sx = 0;
                     sx = dotPacked4x8AccSatEXT(0x01010101, xa.x, sx);
                     sx = dotPacked4x8AccSatEXT(0x01010101, xa.y, sx);

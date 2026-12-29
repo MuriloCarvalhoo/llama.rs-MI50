@@ -29,7 +29,7 @@ impl<'ctx> LayerSplitForward<'ctx> {
         ctx: &'ctx VulkanContext,
         config: &LlamaConfig,
         raw: &GpuRawWeights,
-        aux: &GpuAuxWeights<'ctx>,
+        aux: &'ctx GpuAuxWeights<'ctx>,
     ) -> Result<Self, MatmulError> {
         Self::new_com(ctx, config, raw, aux, false)
     }
@@ -43,7 +43,7 @@ impl<'ctx> LayerSplitForward<'ctx> {
         ctx: &'ctx VulkanContext,
         config: &LlamaConfig,
         raw: &GpuRawWeights,
-        aux: &GpuAuxWeights<'ctx>,
+        aux: &'ctx GpuAuxWeights<'ctx>,
         mtp: bool,
     ) -> Result<Self, MatmulError> {
         let devs = ctx.amd_compute_devices();

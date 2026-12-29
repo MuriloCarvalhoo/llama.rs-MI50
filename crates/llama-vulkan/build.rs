@@ -43,6 +43,13 @@ fn main() {
         ("moe_agrupado.comp", "MOE_AGRUPADO_SPV"),
         // Atenção do bloco de prefill com o KV compartilhado pelo tile de Q.
         ("atencao_bloco.comp", "ATENCAO_BLOCO_SPV"),
+        // Qwen4: hyper-connections e camada de n-gramas.
+        ("hc_norm.comp", "HC_NORM_SPV"),
+        ("hc_quant.comp", "HC_QUANT_SPV"),
+        ("hc_lo.comp", "HC_LO_SPV"),
+        ("hc_mix.comp", "HC_MIX_SPV"),
+        ("ple_gate.comp", "PLE_GATE_SPV"),
+        ("ple_conv.comp", "PLE_CONV_SPV"),
     ];
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());

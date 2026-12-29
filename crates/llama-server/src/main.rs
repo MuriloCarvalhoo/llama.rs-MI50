@@ -180,7 +180,10 @@ fn servir(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("[carga] lendo pesos de {}", modelo.display());
     let raw = llama_model::GpuRawWeights::from_gguf(&f, &bytes, &cfg)?;
-    let aux = llama_model::GpuAuxWeights::from_gguf(&f, &bytes, &cfg)?;
+    let mut aux = llama_model::GpuAuxWeights::from_gguf(&f, &bytes, &cfg)?;
+    if let Some(q) = &cfg.qwen4 {
+        aux.ple_tabela = Some(llama_model::PleTabela::abrir(modelo, &q.ple)?);
+    }
 
     let vk = VulkanContext::new()?;
     let n_gpus = vk.amd_compute_devices().len();

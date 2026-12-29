@@ -1,0 +1,58 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Hyper-connections do Qwen4, passo 1: soma o residual em cada stream e acumula as somas
+// parciais dos quadrados, por stream. É o `norm_fused.comp` com `n_hc` streams.
+//
+//   x[s] += r * 2 * sigmoid(inj[s] / n_hc)      (saída do mixer ou do FFN; opcional)
+//   parciais[wg] = sum(x[s]^2) do pedaço do stream que este workgroup cobre
+//
+// `inj` são as últimas `n_hc` saídas do `down` da mistura que gerou a entrada daquele bloco.
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer XBuf { float x[]; } xb;          // inout [n_tok][n_hc][dim]
+layout(set = 0, binding = 1) readonly buffer RBuf { float r[]; } rb; // [n_tok][dim]
+layout(set = 0, binding = 2) readonly buffer IBuf { float i[]; } ib; // [n_tok][posto + n_hc]
+layout(set = 0, binding = 3) writeonly buffer PBuf { float p[]; } pb;
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint n_hc;
+    uint posto;
+    uint tem_residual;
+} pc;
+
+shared float partial[8];
+
+void main() {
+    uint por_stream = gl_NumWorkGroups.x / pc.n_hc;
+    uint s = gl_WorkGroupID.x / por_stream;
+    uint t = gl_WorkGroupID.y;
+    uint xoff = (t * pc.n_hc + s) * pc.dim;
+    uint ini = (gl_WorkGroupID.x % por_stream) * 256u + gl_LocalInvocationID.x;
+
+    float peso = 0.0;
+    if (pc.tem_residual != 0u) {
+        float inj = ib.i[t * (pc.posto + pc.n_hc) + pc.posto + s] / float(pc.n_hc);
+        peso = 2.0 / (1.0 + exp(-inj));
+    }
+    float ss = 0.0;
+    for (uint i = ini; i < pc.dim; i += por_stream * 256u) {
+        float v = xb.x[xoff + i];
+        if (pc.tem_residual != 0u) {
+            v += rb.r[t * pc.dim + i] * peso;
+            xb.x[xoff + i] = v;
+        }
+        ss += v * v;
+    }
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID == 0u) { partial[gl_SubgroupID] = ss; }
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float total = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; k++) { total += partial[k]; }
+        pb.p[t * gl_NumWorkGroups.x + gl_WorkGroupID.x] = total;
+    }
+}

@@ -515,8 +515,67 @@ pub(crate) struct Cfg {
     pub delta_net: Option<llama_model::DeltaNetConfig>,
     /// `Some` no MoE (qwen35moe); `n_ff` é então o FFN do expert compartilhado.
     pub moe: Option<llama_model::MoeConfig>,
+    pub qwen4: Option<llama_model::Qwen4Config>,
     /// Tokens por bloco do prefill em batch (ver `batch_size`). Dimensiona as ativações.
     pub n_batch: usize,
+}
+
+impl Cfg {
+    /// Floats da stream residual por token: no Qwen4 são `n_hc` streams de `n_embd`.
+    fn largura(&self) -> usize {
+        self.n_embd * self.qwen4.as_ref().map_or(1, |q| q.n_hc)
+    }
+}
+
+/// Projeções de posto baixo de uma mistura de hyper-connections (ver `llama_model::HcRaw`).
+pub(crate) struct HcQ {
+    pub down: QWeight,
+    pub up: QWeight,
+}
+
+/// Ativações das hyper-connections.
+pub(crate) struct HcBufs {
+    /// Saída do `down`: [posto + n_hc]. As `n_hc` últimas valem até a soma do residual.
+    pub lo: Buf,
+    /// Saída do `up`, o gate por stream: [n_hc * n_embd].
+    pub gate: Buf,
+}
+
+/// Camada de n-gramas (PLE): pesos f32, ativações e o histórico da convolução.
+pub(crate) struct PleBufs {
+    pub key: Buf,
+    pub value: Buf,
+    pub norm_key: Buf,
+    pub norm_query: Buf,
+    pub norm_conv: Buf,
+    pub conv: Buf,
+    /// Estado recorrente: [n_hc * n_embd][historico].
+    pub hist: Buf,
+    /// Vetores dos tokens do passo, escritos pelo host e copiados para `emb`.
+    pub stage: Buf,
+    pub emb: Buf,
+    pub b_key: Buf,
+    pub b_value: Buf,
+    pub gate: Buf,
+}
+
+impl PleBufs {
+    fn bufs(&self) -> [&Buf; 12] {
+        [
+            &self.key,
+            &self.value,
+            &self.norm_key,
+            &self.norm_query,
+            &self.norm_conv,
+            &self.conv,
+            &self.hist,
+            &self.stage,
+            &self.emb,
+            &self.b_key,
+            &self.b_value,
+            &self.gate,
+        ]
+    }
 }
 
 /// Pesos Q8_0 residentes de uma camada.
@@ -527,6 +586,8 @@ pub(crate) struct LayerQ {
     pub ffn_down: QWeight,
     /// Experts roteados do MoE; `ffn_*` acima são então os do expert compartilhado.
     pub moe: Option<MoeQ>,
+    /// Hyper-connections do mixer e do FFN (Qwen4).
+    pub hc: Option<[HcQ; 2]>,
 }
 
 /// Tensores 3D dos experts de uma camada MoE, um expert depois do outro.
@@ -715,6 +776,18 @@ pub(crate) enum PipeId {
     MoeAgrupadoIq3,
     MoeAgrupadoQ5K,
     MoeAgrupadoQ6K,
+    MoeQ4K,
+    MoeIq4,
+    MoeAgrupadoQ4K,
+    MoeAgrupadoIq4,
+    /// Hyper-connections do Qwen4, na ordem — ver `plano_hc`.
+    HcNorm,
+    HcQuant,
+    HcLo,
+    HcMix,
+    /// Camada de n-gramas do Qwen4 — ver `plano_ple`.
+    PleGate,
+    PleConv,
 }
 
 impl PipeId {
@@ -769,6 +842,16 @@ impl PipeId {
             PipeId::MoeAgrupadoIq3 => "moe_agrupado_iq3",
             PipeId::MoeAgrupadoQ5K => "moe_agrupado_q5k",
             PipeId::MoeAgrupadoQ6K => "moe_agrupado_q6k",
+            PipeId::MoeQ4K => "moe_q4k",
+            PipeId::MoeIq4 => "moe_iq4",
+            PipeId::MoeAgrupadoQ4K => "moe_agrup_q4k",
+            PipeId::MoeAgrupadoIq4 => "moe_agrup_iq4",
+            PipeId::HcNorm => "hc_norm",
+            PipeId::HcQuant => "hc_quant",
+            PipeId::HcLo => "hc_lo",
+            PipeId::HcMix => "hc_mix",
+            PipeId::PleGate => "ple_gate",
+            PipeId::PleConv => "ple_conv",
         }
     }
 
@@ -812,7 +895,20 @@ impl PipeId {
             | PipeId::MoeAgrupadoQ3K
             | PipeId::MoeAgrupadoIq3
             | PipeId::MoeAgrupadoQ5K
-            | PipeId::MoeAgrupadoQ6K => (&[0, 1, 2, 4], &[3]),
+            | PipeId::MoeAgrupadoQ6K
+            | PipeId::MoeQ4K
+            | PipeId::MoeIq4
+            | PipeId::MoeAgrupadoQ4K
+            | PipeId::MoeAgrupadoIq4 => (&[0, 1, 2, 4], &[3]),
+            // x inout, saída do bloco, injeção → parciais por stream.
+            PipeId::HcNorm => (&[0, 1, 2], &[0, 3]),
+            PipeId::HcQuant => (&[0, 1, 2], &[3, 4]),
+            PipeId::HcLo => (&[0], &[1, 2]),
+            // x, w, parciais, gate → entrada do bloco, em f32 e em int8.
+            PipeId::HcMix => (&[0, 1, 2, 3], &[4, 5, 6]),
+            PipeId::PleGate => (&[0, 1, 2, 3, 4], &[5]),
+            // histórico e stream são inout.
+            PipeId::PleConv => (&[0, 1, 2, 3, 4, 5], &[0, 5]),
             PipeId::MoeContar => (&[0], &[1]),
             PipeId::MoeRouter => (&[0, 1], &[2]),
             PipeId::MoeTopk => (&[0], &[1, 2]),
@@ -868,6 +964,15 @@ pub(crate) enum PushSpec {
     /// Redução dos parciais do split: precisa do número de fatias, escolhido na gravação
     /// a partir de `total_len`.
     AttnReduce,
+}
+
+/// Push constants só de inteiros, conhecidos na construção do plano.
+fn push_u32(v: &[usize]) -> PushSpec {
+    PushSpec::Static(
+        v.iter()
+            .flat_map(|&x| u32::try_from(x).unwrap_or(u32::MAX).to_le_bytes())
+            .collect(),
+    )
 }
 
 /// Fecha um dispatch genérico do plano: pipeline, bindings, grupos e push constants.
@@ -1068,6 +1173,8 @@ pub(crate) struct ResidentState<'w> {
     pub pesos_mem: crate::alloc::GpuAllocator,
     pub qw: Vec<LayerQ>,
     pub output_w: QWeight,
+    /// Mistura final do Qwen4, no lugar da norma de saída.
+    pub hc_final: Option<HcQ>,
     pub aux: Vec<LayerAux>,
     pub output_norm_buf: Buf,
     pub freq_buf: Buf,
@@ -1101,6 +1208,12 @@ pub(crate) struct ResidentState<'w> {
     pub dn: Option<DnBufs>,
     /// Buffers do MoE (qwen35moe). `None` nos modelos sem experts.
     pub moe: Option<MoeBufs>,
+    pub hc: Option<HcBufs>,
+    /// Só no shard que executa a camada de n-gramas, que é o primeiro.
+    pub ple: Option<PleBufs>,
+    pub ple_tabela: Option<&'w llama_model::PleTabela>,
+    /// Tokens da sequência por posição: o hash de n-gramas olha os anteriores ao passo.
+    pub historico: RefCell<Vec<u32>>,
     /// Ativacao quantizada em int8 (8 uints por bloco de 32) e escala por bloco,
     /// produzidas uma vez por matvec pelo dispatch `QuantizeX`.
     pub b_xq: Buf,
@@ -1119,7 +1232,7 @@ pub(crate) struct ResidentState<'w> {
     /// que só quem serve várias requisições sobre a mesma sessão usa. Fica vazia nas
     /// arquiteturas densas, onde não há nada recorrente e o snapshot é só o comprimento
     /// do KV.
-    pub snap: RefCell<Vec<(Buf, Buf)>>,
+    pub snap: RefCell<Vec<Buf>>,
     /// Comprimento do KV-cache no snapshot. `None` = nenhum snapshot válido.
     pub snap_len: std::cell::Cell<Option<usize>>,
     pub plan: Vec<PlannedOp>,
@@ -1275,6 +1388,16 @@ pub struct ResidentForward<'ctx> {
     pub(crate) moe_agrupado_iq3: ComputePipeline,
     pub(crate) moe_agrupado_q5k: ComputePipeline,
     pub(crate) moe_agrupado_q6k: ComputePipeline,
+    pub(crate) moe_q4k: ComputePipeline,
+    pub(crate) moe_iq4: ComputePipeline,
+    pub(crate) moe_agrupado_q4k: ComputePipeline,
+    pub(crate) moe_agrupado_iq4: ComputePipeline,
+    pub(crate) hc_norm: ComputePipeline,
+    pub(crate) hc_quant: ComputePipeline,
+    pub(crate) hc_lo: ComputePipeline,
+    pub(crate) hc_mix: ComputePipeline,
+    pub(crate) ple_gate: ComputePipeline,
+    pub(crate) ple_conv: ComputePipeline,
     pub(crate) desc_pool: vk::DescriptorPool,
     pub(crate) state: Option<ResidentState<'ctx>>,
     /// Clock fixo enquanto houver geração (ver `pstate.rs`). Só no backend carregado.
@@ -1638,6 +1761,19 @@ impl<'ctx> ResidentForward<'ctx> {
             ComputePipeline::with(d, crate::MOE_AGRUPADO_SPV, 5, push_mv, &[(0, 2)])?;
         let moe_agrupado_q6k =
             ComputePipeline::with(d, crate::MOE_AGRUPADO_SPV, 5, push_mv, &[(0, 3)])?;
+        let moe_q4k = ComputePipeline::with(d, crate::MOE_MATVEC_SPV, 5, 16, &[(0, 4)])?;
+        let moe_iq4 = ComputePipeline::with(d, crate::MOE_MATVEC_SPV, 5, 16, &[(0, 5)])?;
+        let moe_agrupado_q4k =
+            ComputePipeline::with(d, crate::MOE_AGRUPADO_SPV, 5, push_mv, &[(0, 4)])?;
+        let moe_agrupado_iq4 =
+            ComputePipeline::with(d, crate::MOE_AGRUPADO_SPV, 5, push_mv, &[(0, 5)])?;
+        // Qwen4: hyper-connections e camada de n-gramas.
+        let hc_norm = ComputePipeline::with(d, crate::HC_NORM_SPV, 4, 16, &[])?;
+        let hc_quant = ComputePipeline::with(d, crate::HC_QUANT_SPV, 5, 16, &[])?;
+        let hc_lo = ComputePipeline::with(d, crate::HC_LO_SPV, 3, 16, &[])?;
+        let hc_mix = ComputePipeline::with(d, crate::HC_MIX_SPV, 7, 16, &[])?;
+        let ple_gate = ComputePipeline::with(d, crate::PLE_GATE_SPV, 6, 12, &[])?;
+        let ple_conv = ComputePipeline::with(d, crate::PLE_CONV_SPV, 6, 12, &[])?;
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -1710,6 +1846,16 @@ impl<'ctx> ResidentForward<'ctx> {
             moe_agrupado_iq3,
             moe_agrupado_q5k,
             moe_agrupado_q6k,
+            moe_q4k,
+            moe_iq4,
+            moe_agrupado_q4k,
+            moe_agrupado_iq4,
+            hc_norm,
+            hc_quant,
+            hc_lo,
+            hc_mix,
+            ple_gate,
+            ple_conv,
             desc_pool,
             state: None,
             pstate: None,
@@ -1728,7 +1874,7 @@ impl<'ctx> ResidentForward<'ctx> {
         ctx: &'ctx VulkanContext,
         config: &LlamaConfig,
         raw: &GpuRawWeights,
-        aux: &GpuAuxWeights<'ctx>,
+        aux: &'ctx GpuAuxWeights<'ctx>,
     ) -> Result<Self, MatmulError> {
         let dev = Self::pick_device(ctx);
         Self::new_shard(ctx, config, raw, aux, Shard::whole(dev, config.n_layer))
@@ -1739,7 +1885,7 @@ impl<'ctx> ResidentForward<'ctx> {
         ctx: &'ctx VulkanContext,
         config: &LlamaConfig,
         raw: &GpuRawWeights,
-        aux: &GpuAuxWeights<'ctx>,
+        aux: &'ctx GpuAuxWeights<'ctx>,
         mtp: bool,
     ) -> Result<Self, MatmulError> {
         let dev = Self::pick_device(ctx);
@@ -1759,7 +1905,7 @@ impl<'ctx> ResidentForward<'ctx> {
         ctx: &'ctx VulkanContext,
         config: &LlamaConfig,
         raw: &GpuRawWeights,
-        aux: &GpuAuxWeights<'ctx>,
+        aux: &'ctx GpuAuxWeights<'ctx>,
         shard: Shard,
     ) -> Result<Self, MatmulError> {
         Self::new_shard_com(ctx, config, raw, aux, shard, false)
@@ -1780,7 +1926,7 @@ impl<'ctx> ResidentForward<'ctx> {
         ctx: &'ctx VulkanContext,
         config: &LlamaConfig,
         raw: &GpuRawWeights,
-        aux: &GpuAuxWeights<'ctx>,
+        aux: &'ctx GpuAuxWeights<'ctx>,
         shard: Shard,
         mtp: bool,
     ) -> Result<Self, MatmulError> {
@@ -1819,9 +1965,11 @@ impl<'ctx> ResidentForward<'ctx> {
                 shard,
                 delta_net: config.delta_net.clone(),
                 moe: config.moe.clone(),
+                qwen4: config.qwen4.clone(),
                 n_batch: batch_do_modelo(raw),
             };
             let nbatch = cfg.n_batch;
+            let largo = cfg.largura();
 
             // Teto do que os pesos deste shard ocupam na VRAM: o repack Q8_0 é o que mais
             // cresce (34→36 B), então `cru × 36/34` cobre todos os tipos. É só a dica que
@@ -1850,6 +1998,16 @@ impl<'ctx> ResidentForward<'ctx> {
              -> Result<QWeight, MatmulError> {
                 let gpu = u.tensor(t.ty, t.bytes, n_in, n_out)?;
                 Ok(QWeight { ty: t.ty, gpu })
+            };
+            let up_hc = |u: &mut crate::tensor::Uploader<'_>,
+                         h: &llama_model::HcRaw<'_>,
+                         extra: usize|
+             -> Result<HcQ, MatmulError> {
+                let posto = cfg.qwen4.as_ref().map_or(0, |q| q.hc_rank);
+                Ok(HcQ {
+                    down: up_q(u, &h.down, largo, posto + extra)?,
+                    up: up_q(u, &h.up, posto, largo)?,
+                })
             };
             let mut qw = Vec::with_capacity(cfg.n_layer);
             for lw in &raw.layers[shard.first_layer..shard.end_layer] {
@@ -1915,9 +2073,19 @@ impl<'ctx> ResidentForward<'ctx> {
                     ffn_up: up_q(&mut upl, &lw.ffn_up, cfg.n_embd, cfg.n_ff)?,
                     ffn_down: up_q(&mut upl, &lw.ffn_down, cfg.n_ff, cfg.n_embd)?,
                     moe,
+                    hc: match (&lw.hc, &cfg.qwen4) {
+                        (Some([a, b]), Some(q)) => {
+                            Some([up_hc(&mut upl, a, q.n_hc)?, up_hc(&mut upl, b, q.n_hc)?])
+                        }
+                        _ => None,
+                    },
                 });
             }
             let output_w = up_q(&mut upl, &raw.output, cfg.n_embd, cfg.vocab)?;
+            let hc_final = match &raw.hc_final {
+                Some(h) if shard.is_last() => Some(up_hc(&mut upl, h, 0)?),
+                _ => None,
+            };
 
             // Auxiliares f32 (normas, tabela de frequências, estado inicial): buffer
             // device-local próprio, mas a cópia entra na mesma fila de lotes dos pesos —
@@ -1997,7 +2165,7 @@ impl<'ctx> ResidentForward<'ctx> {
             // verify tem dois tokens, e `LLAMA_RS_BATCH=1` deixaria os buffers apertados
             // para ele.
             let nblk = if mtp { nbatch.max(VERIFY_TOK) } else { nbatch };
-            let embd_stage = Buf::host(ctx, phys, d, (config.n_embd * nblk * 4) as vk::DeviceSize)?;
+            let embd_stage = Buf::host(ctx, phys, d, (largo * nblk * 4) as vk::DeviceSize)?;
 
             // Só as camadas de atenção têm KV-cache: no qwen35 as outras três de cada
             // quatro são delta-net, com estado recorrente de tamanho fixo. Reservar por
@@ -2027,6 +2195,31 @@ impl<'ctx> ResidentForward<'ctx> {
             };
             let nf1 = |n: usize| -> Result<Buf, MatmulError> {
                 Buf::device(ctx, phys, d, (n * 4) as vk::DeviceSize)
+            };
+            let ple = match (&config.qwen4, &aux.ple) {
+                (Some(q), Some(p)) if shard.is_first() => {
+                    if q.ple.camada >= shard.end_layer || (q.ple.kernel, q.ple.ngrama) != (4, 3) {
+                        // O passo do host (hash e leitura do disco) só existe no primeiro
+                        // shard, e o `ple_conv.comp` tem K e DIL fixos.
+                        return Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+                    }
+                    let bytes = (config.n_embd * nblk * 4) as vk::DeviceSize;
+                    Some(PleBufs {
+                        key: mk(&mut upl, &p.key)?,
+                        value: mk(&mut upl, &p.value)?,
+                        norm_key: mk(&mut upl, &p.norm_key)?,
+                        norm_query: mk(&mut upl, &p.norm_query)?,
+                        norm_conv: mk(&mut upl, &p.norm_conv)?,
+                        conv: mk(&mut upl, &p.conv)?,
+                        hist: mk(&mut upl, &vec![0f32; largo * q.ple.historico()])?,
+                        stage: Buf::host(ctx, phys, d, bytes)?,
+                        emb: nf(config.n_embd)?,
+                        b_key: nf(largo)?,
+                        b_value: nf(config.n_embd)?,
+                        gate: nf(q.n_hc * 2)?,
+                    })
+                }
+                _ => None,
             };
             // Colunas de logits: 1 no decode e no prefill, 2 no verify (os dois tokens).
             let cols_logits = if mtp { VERIFY_TOK } else { 1 };
@@ -2105,7 +2298,7 @@ impl<'ctx> ResidentForward<'ctx> {
             let saida_floats = if shard.is_last() {
                 config.vocab * cols_logits
             } else {
-                config.n_embd * nblk
+                largo * nblk
             };
             let logits_host = Buf::host_read(ctx, phys, d, (saida_floats * 4) as vk::DeviceSize)?;
             // Memória host-visible recém-criada com esse tamanho, ainda não mapeada.
@@ -2121,6 +2314,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 pesos_mem,
                 qw,
                 output_w,
+                hc_final,
                 aux: aux_buf,
                 output_norm_buf,
                 freq_buf,
@@ -2129,7 +2323,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 embd_stage,
                 kcache,
                 vcache,
-                b_x: nf(config.n_embd)?,
+                b_x: nf(largo)?,
                 b_normed: nf(config.n_embd)?,
                 // NORM_P1_WG é o teto de workgroups do passo 1, então basta esse tanto de floats.
                 b_parciais: nf(NORM_P1_WG as usize)?,
@@ -2151,8 +2345,8 @@ impl<'ctx> ResidentForward<'ctx> {
                 // Com MTP são duas colunas: o verify precisa dos logits dos dois tokens.
                 b_logits: nf1(config.vocab * cols_logits)?,
                 b_ffn: nf(config.n_embd)?,
-                b_xq: nf(config.n_embd.max(config.n_ff) / 32 * 8)?,
-                b_xd: nf(config.n_embd.max(config.n_ff) / 32)?,
+                b_xq: nf(largo.max(config.n_ff) / 32 * 8)?,
+                b_xd: nf(largo.max(config.n_ff) / 32)?,
                 dn: match config.delta_net.as_ref() {
                     Some(dn) => {
                         let key_dim = dn.d_state * dn.n_k_heads;
@@ -2194,6 +2388,16 @@ impl<'ctx> ResidentForward<'ctx> {
                     }
                     None => None,
                 },
+                hc: match &config.qwen4 {
+                    Some(q) => Some(HcBufs {
+                        lo: nf(q.hc_rank + q.n_hc)?,
+                        gate: nf(largo)?,
+                    }),
+                    None => None,
+                },
+                ple_tabela: ple.as_ref().and(aux.ple_tabela.as_ref()),
+                ple,
+                historico: RefCell::new(Vec::new()),
                 // Saída deste shard: logits no último, stream residual nos demais.
                 logits_host,
                 logits_mapa,
@@ -3030,7 +3234,8 @@ impl<'ctx> ResidentForward<'ctx> {
             PushSpec::Static(push_norm(
                 u32::try_from(dn_cfg.head_v_dim()).unwrap_or(u32::MAX),
                 u32::try_from(heads_v).unwrap_or(u32::MAX),
-                1,
+                // O gate da saída é silu no Qwen3.5 e sigmoid no Qwen4.
+                if c.qwen4.is_some() { 3 } else { 1 },
                 eps,
             )),
         )?);
@@ -3800,6 +4005,8 @@ impl<'ctx> ResidentForward<'ctx> {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pf.pool, 0);
         }
 
+        self.preparar_ple(st, tokens, pos + 1 - n_tok)?;
+
         let mut reserva = st.lote_cmds.iter();
         for (op_idx, op) in plan.iter().enumerate() {
             if modo == Modo::Batch
@@ -3819,7 +4026,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 PlannedOp::Embed => {
                     // Fonte: a linha de cada token do bloco (primeiro shard) ou a stream
                     // residual que veio da GPU anterior. Vai para `embd_stage` e daí para b_x.
-                    let bytes = (c.n_embd * n_tok * 4) as vk::DeviceSize;
+                    let bytes = (c.largura() * n_tok * 4) as vk::DeviceSize;
                     if let (Some(entrada), None) = (&self.p2p_entrada, x_in) {
                         let off = self.offset_p2p(entrada);
                         crate::p2p::gravar_recebimento(
@@ -3834,7 +4041,16 @@ impl<'ctx> ResidentForward<'ctx> {
                         // Dequantiza só as linhas deste passo: uma no decode, `n_tok` no
                         // bloco de prefill. A tabela inteira em f32 custaria 5,1 GB de RAM.
                         let linhas: Option<Vec<f32>> = match (x_in, st.token_embd.as_ref()) {
-                            (None, Some(te)) => te.linhas(tokens).ok(),
+                            (None, Some(te)) => te.linhas(tokens).ok().map(|v| {
+                                // Os streams do Qwen4 começam todos iguais ao embedding.
+                                let n_hc = c.largura() / c.n_embd;
+                                if n_hc == 1 {
+                                    return v;
+                                }
+                                v.chunks_exact(c.n_embd)
+                                    .flat_map(|l| l.repeat(n_hc))
+                                    .collect()
+                            }),
                             _ => None,
                         };
                         if let Some(src) = x_in.or(linhas.as_deref()) {
@@ -3846,7 +4062,7 @@ impl<'ctx> ResidentForward<'ctx> {
                                 bytes,
                                 vk::MemoryMapFlags::empty(),
                             ) {
-                                mapa.escrever(&src[..c.n_embd * n_tok]);
+                                mapa.escrever(&src[..c.largura() * n_tok]);
                                 d.unmap_memory(st.embd_stage.mem);
                             }
                         }
@@ -3927,7 +4143,7 @@ impl<'ctx> ResidentForward<'ctx> {
         self.full_barrier(cmd);
 
         if let Some(saida) = &self.p2p_saida {
-            let bytes = (c.n_embd * n_tok * 4) as vk::DeviceSize;
+            let bytes = (c.largura() * n_tok * 4) as vk::DeviceSize;
             let off = self.offset_p2p(saida);
             crate::p2p::gravar_envio(&self.dev, cmd, st.b_x.buffer, saida, off, bytes);
             return Ok(cmd);
@@ -3949,7 +4165,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 },
             )
         } else {
-            (&st.b_x, c.n_embd * n_tok)
+            (&st.b_x, c.largura() * n_tok)
         };
         let region = vk::BufferCopy {
             src_offset: 0,
@@ -3959,6 +4175,34 @@ impl<'ctx> ResidentForward<'ctx> {
         // cmd em gravação; ambos os buffers vivem no state.
         d.cmd_copy_buffer(cmd, src.buffer, st.logits_host.buffer, &[region]);
         Ok(cmd)
+    }
+
+    /// Camada de n-gramas: registra os tokens do passo, calcula os hashes e deixa os vetores
+    /// lidos do disco no staging. No-op fora do shard que tem a camada.
+    fn preparar_ple(
+        &self,
+        st: &ResidentState<'_>,
+        tokens: &[u32],
+        pos0: usize,
+    ) -> Result<(), MatmulError> {
+        let (Some(p), Some(q)) = (&st.ple, &st.cfg.qwen4) else {
+            return Ok(());
+        };
+        let mut hist = st.historico.borrow_mut();
+        // Um recuo de sessão ou uma proposta rejeitada volta a posição: o que vem depois cai.
+        hist.resize(pos0, q.ple.eos);
+        hist.extend_from_slice(tokens);
+        let v = st
+            .ple_tabela
+            .ok_or_else(|| MatmulError::Modelo("tabela de n-gramas não foi aberta".into()))?
+            .vetores(&q.ple, &hist, pos0, tokens.len())
+            .map_err(|e| MatmulError::Modelo(e.to_string()))?;
+        let d = &self.dev.device;
+        let bytes = (v.len() * 4) as vk::DeviceSize;
+        d.map_memory(p.stage.mem, 0, bytes, vk::MemoryMapFlags::empty())?
+            .escrever(&v);
+        d.unmap_memory(p.stage.mem);
+        Ok(())
     }
 
     /// Grava o plano da cabeça MTP em `cmd` (já em `begin`).
@@ -4182,6 +4426,16 @@ impl<'ctx> ResidentForward<'ctx> {
             PipeId::MoeAgrupadoIq3 => &self.moe_agrupado_iq3,
             PipeId::MoeAgrupadoQ5K => &self.moe_agrupado_q5k,
             PipeId::MoeAgrupadoQ6K => &self.moe_agrupado_q6k,
+            PipeId::MoeQ4K => &self.moe_q4k,
+            PipeId::MoeIq4 => &self.moe_iq4,
+            PipeId::MoeAgrupadoQ4K => &self.moe_agrupado_q4k,
+            PipeId::MoeAgrupadoIq4 => &self.moe_agrupado_iq4,
+            PipeId::HcNorm => &self.hc_norm,
+            PipeId::HcQuant => &self.hc_quant,
+            PipeId::HcLo => &self.hc_lo,
+            PipeId::HcMix => &self.hc_mix,
+            PipeId::PleGate => &self.ple_gate,
+            PipeId::PleConv => &self.ple_conv,
         }
     }
 
@@ -4583,7 +4837,33 @@ impl<'ctx> ResidentForward<'ctx> {
             // anterior** (`b_ffn`), que antes era um `Add` próprio no fim do laço: com
             // `l == 0` não há o que somar, porque `b_x` acabou de vir do embedding (ou da
             // GPU anterior, nos shards seguintes).
-            plan.extend(norma(&st.b_ffn, &la.attn_norm, l > 0)?);
+            let residual = (l > 0).then_some(&st.b_ffn);
+            if let Some([hc, _]) = &lq.hc {
+                let camada = c.shard.first_layer + l;
+                let ple = st.ple.as_ref().zip(c.qwen4.as_ref());
+                match ple.filter(|(_, q)| q.ple.camada == camada) {
+                    // A camada de n-gramas soma direto na stream: o residual entra antes.
+                    Some((p, q)) => {
+                        if let Some(r) = residual {
+                            plan.push(self.op_hc_norm(st, Some(r), n_tok)?);
+                        }
+                        plan.extend(self.plano_ple(st, p, q, n_tok)?);
+                        plan.extend(self.plano_hc(st, hc, &la.attn_norm, None, n_tok, &mv_com)?);
+                    }
+                    None => {
+                        plan.extend(self.plano_hc(
+                            st,
+                            hc,
+                            &la.attn_norm,
+                            residual,
+                            n_tok,
+                            &mv_com,
+                        )?);
+                    }
+                }
+            } else {
+                plan.extend(norma(&st.b_ffn, &la.attn_norm, l > 0)?);
+            }
             // Camada de atenção linear (qwen35): caminho próprio, que troca o KV-cache
             // por estado recorrente. Os dois caminhos deixam o resultado em `b_proj`, e o
             // fecho da camada (residual + norma + FFN) é comum.
@@ -4851,7 +5131,18 @@ impl<'ctx> ResidentForward<'ctx> {
                 plan.push(mv(w_o, &st.b_proj, attn_dim, c.n_embd)?);
             }
             // Norma do FFN, absorvendo o residual do mixer (`b_proj`).
-            plan.extend(norma(&st.b_proj, &la.ffn_norm, true)?);
+            if let Some([_, hc]) = &lq.hc {
+                plan.extend(self.plano_hc(
+                    st,
+                    hc,
+                    &la.ffn_norm,
+                    Some(&st.b_proj),
+                    n_tok,
+                    &mv_com,
+                )?);
+            } else {
+                plan.extend(norma(&st.b_proj, &la.ffn_norm, true)?);
+            }
             plan.push(mv(&lq.ffn_gate, &st.b_gate, c.n_embd, c.n_ff)?);
             plan.push(mv(&lq.ffn_up, &st.b_up, c.n_embd, c.n_ff)?);
             // Os experts do MoE leem a mesma entrada int8 do compartilhado (`b_xq`/`b_xd`),
@@ -4888,7 +5179,19 @@ impl<'ctx> ResidentForward<'ctx> {
 
         if c.shard.is_last() {
             // Norma final, absorvendo o residual do FFN da última camada.
-            plan.extend(norma(&st.b_ffn, &st.output_norm_buf, rodou_camada)?);
+            if let Some(hc) = &st.hc_final {
+                let residual = rodou_camada.then_some(&st.b_ffn);
+                plan.extend(self.plano_hc(
+                    st,
+                    hc,
+                    &st.output_norm_buf,
+                    residual,
+                    n_tok,
+                    &mv_com,
+                )?);
+            } else {
+                plan.extend(norma(&st.b_ffn, &st.output_norm_buf, rodou_camada)?);
+            }
             // A projeção de logits é o maior matvec do modelo (vocab × n_embd), e no
             // prefill só o **último** token do bloco tem logits que interessam: os outros
             // já estão no KV-cache. Então requantiza esse token no início de `b_xq`/`b_xd`
@@ -4933,6 +5236,10 @@ impl<'ctx> ResidentForward<'ctx> {
         } else if rodou_camada {
             // Shard intermediário: a stream residual que segue para a próxima GPU precisa
             // do último residual, e aqui não há norma para absorvê-lo.
+            if c.qwen4.is_some() {
+                plan.push(self.op_hc_norm(st, Some(&st.b_ffn), n_tok)?);
+                return Ok(plan);
+            }
             plan.push(mk(
                 PipeId::Add,
                 &[
@@ -4945,6 +5252,185 @@ impl<'ctx> ResidentForward<'ctx> {
         }
 
         Ok(plan)
+    }
+
+    /// Soma do residual nos streams e somas parciais dos quadrados — ver `hc_norm.comp`.
+    fn op_hc_norm(
+        &self,
+        st: &ResidentState<'_>,
+        residual: Option<&Buf>,
+        n_tok: usize,
+    ) -> Result<PlannedOp, MatmulError> {
+        let c = &st.cfg;
+        let (q, h) = c
+            .qwen4
+            .as_ref()
+            .zip(st.hc.as_ref())
+            .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
+        let nbt = |n: usize| (n * n_tok * 4) as vk::DeviceSize;
+        let op = self.mk_op(
+            PipeId::HcNorm,
+            &[
+                (st.b_x.buffer, 0, nbt(c.largura())),
+                (residual.unwrap_or(&st.b_ffn).buffer, 0, nbt(c.n_embd)),
+                (h.lo.buffer, 0, nbt(q.hc_rank + q.n_hc)),
+                (st.b_parciais.buffer, 0, st.b_parciais.size),
+            ],
+            NORM_P1_WG,
+            push_u32(&[c.n_embd, q.n_hc, q.hc_rank, usize::from(residual.is_some())]),
+        )?;
+        Ok(Self::com_y(op, u32::try_from(n_tok).unwrap_or(1)))
+    }
+
+    /// Mistura de hyper-connections: dos `n_hc` streams de `b_x` à entrada do bloco em
+    /// `b_normed` (e em int8 em `b_xq`/`b_xd`) — o papel da norma nas outras arquiteturas.
+    /// `residual` é a saída do bloco anterior, somada antes com o peso que ficou em `lo`.
+    fn plano_hc(
+        &self,
+        st: &ResidentState<'_>,
+        hc: &HcQ,
+        norma: &Buf,
+        residual: Option<&Buf>,
+        n_tok: usize,
+        mv_com: &MkMatvecCom<'_>,
+    ) -> Result<Vec<PlannedOp>, MatmulError> {
+        let c = &st.cfg;
+        let (q, h) = c
+            .qwen4
+            .as_ref()
+            .zip(st.hc.as_ref())
+            .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
+        let nt = u32::try_from(n_tok).unwrap_or(1);
+        let nbt = |n: usize| (n * n_tok * 4) as vk::DeviceSize;
+        let largo = c.largura();
+        let ativ = (&st.b_xq, &st.b_xd);
+        // A última mistura não tem as linhas da injeção.
+        let passo = hc.down.gpu.n_out;
+        let mut push_norma = Vec::with_capacity(16);
+        for v in [c.n_embd, q.n_hc, NORM_P1_WG as usize] {
+            push_norma.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+        }
+        push_norma.extend_from_slice(&c.rms_eps.to_le_bytes());
+        Ok(vec![
+            self.op_hc_norm(st, residual, n_tok)?,
+            Self::com_y(
+                self.mk_op(
+                    PipeId::HcQuant,
+                    &[
+                        (st.b_x.buffer, 0, nbt(largo)),
+                        (norma.buffer, 0, norma.size),
+                        (st.b_parciais.buffer, 0, st.b_parciais.size),
+                        (st.b_xq.buffer, 0, st.b_xq.size),
+                        (st.b_xd.buffer, 0, st.b_xd.size),
+                    ],
+                    Self::groups_for(largo / 32),
+                    PushSpec::Static(push_norma.clone()),
+                )?,
+                nt,
+            ),
+            mv_com(&hc.down, &h.lo, ativ, largo, passo)?,
+            self.mk_op(
+                PipeId::HcLo,
+                &[
+                    (h.lo.buffer, 0, nbt(passo)),
+                    (st.b_xq.buffer, 0, st.b_xq.size),
+                    (st.b_xd.buffer, 0, st.b_xd.size),
+                ],
+                Self::groups_for(q.hc_rank / 32 * n_tok),
+                push_u32(&[q.hc_rank, passo, q.n_hc, n_tok]),
+            )?,
+            mv_com(&hc.up, &h.gate, ativ, q.hc_rank, largo)?,
+            Self::com_y(
+                self.mk_op(
+                    PipeId::HcMix,
+                    &[
+                        (st.b_x.buffer, 0, nbt(largo)),
+                        (norma.buffer, 0, norma.size),
+                        (st.b_parciais.buffer, 0, st.b_parciais.size),
+                        (h.gate.buffer, 0, nbt(largo)),
+                        (st.b_normed.buffer, 0, nbt(c.n_embd)),
+                        (st.b_xq.buffer, 0, st.b_xq.size),
+                        (st.b_xd.buffer, 0, st.b_xd.size),
+                    ],
+                    Self::groups_for(c.n_embd / 32),
+                    PushSpec::Static(push_norma),
+                )?,
+                nt,
+            ),
+        ])
+    }
+
+    /// Camada de n-gramas do Qwen4: projeta os vetores lidos da tabela (chave por stream e
+    /// valor), e soma na stream o valor com gate e a convolução causal dele.
+    fn plano_ple(
+        &self,
+        st: &ResidentState<'_>,
+        p: &PleBufs,
+        q: &llama_model::Qwen4Config,
+        n_tok: usize,
+    ) -> Result<Vec<PlannedOp>, MatmulError> {
+        let c = &st.cfg;
+        let nt = u32::try_from(n_tok).unwrap_or(1);
+        let nbt = |n: usize| (n * n_tok * 4) as vk::DeviceSize;
+        let largo = c.largura();
+        // O matvec f32 do roteador serve às duas projeções: 4 linhas por workgroup em X, 8
+        // tokens em Y.
+        let proj = |peso: &Buf, dst: &Buf, n_out: usize| -> Result<PlannedOp, MatmulError> {
+            let op = self.mk_op(
+                PipeId::MoeRouter,
+                &[
+                    (peso.buffer, 0, peso.size),
+                    (p.emb.buffer, 0, nbt(c.n_embd)),
+                    (dst.buffer, 0, nbt(n_out)),
+                ],
+                u32::try_from(n_out.div_ceil(4)).unwrap_or(u32::MAX),
+                push_u32(&[c.n_embd, n_out, n_tok]),
+            )?;
+            Ok(Self::com_y(op, nt.div_ceil(8)))
+        };
+        let mut push_gate = Vec::with_capacity(12);
+        for v in [c.n_embd, q.n_hc] {
+            push_gate.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+        }
+        push_gate.extend_from_slice(&c.rms_eps.to_le_bytes());
+        Ok(vec![
+            PlannedOp::Copia {
+                src: p.stage.buffer,
+                dst: p.emb.buffer,
+                bytes: nbt(c.n_embd),
+            },
+            proj(&p.key, &p.b_key, largo)?,
+            proj(&p.value, &p.b_value, c.n_embd)?,
+            Self::com_y(
+                self.mk_op(
+                    PipeId::PleGate,
+                    &[
+                        (p.b_key.buffer, 0, nbt(largo)),
+                        (p.b_value.buffer, 0, nbt(c.n_embd)),
+                        (st.b_x.buffer, 0, nbt(largo)),
+                        (p.norm_key.buffer, 0, p.norm_key.size),
+                        (p.norm_query.buffer, 0, p.norm_query.size),
+                        (p.gate.buffer, 0, nbt(q.n_hc * 2)),
+                    ],
+                    u32::try_from(q.n_hc).unwrap_or(u32::MAX),
+                    PushSpec::Static(push_gate),
+                )?,
+                nt,
+            ),
+            self.mk_op(
+                PipeId::PleConv,
+                &[
+                    (p.hist.buffer, 0, p.hist.size),
+                    (p.b_value.buffer, 0, nbt(c.n_embd)),
+                    (p.gate.buffer, 0, nbt(q.n_hc * 2)),
+                    (p.norm_conv.buffer, 0, p.norm_conv.size),
+                    (p.conv.buffer, 0, p.conv.size),
+                    (st.b_x.buffer, 0, nbt(largo)),
+                ],
+                Self::groups_for(largo),
+                push_u32(&[c.n_embd, q.n_hc, n_tok]),
+            )?,
+        ])
     }
 
     /// Ops dos experts roteados de uma camada MoE, depois do expert compartilhado já ter
@@ -4991,6 +5477,8 @@ impl<'ctx> ResidentForward<'ctx> {
                 gguf::GgmlType::IQ3_XXS => PipeId::MoeIq3,
                 gguf::GgmlType::Q5_K => PipeId::MoeQ5K,
                 gguf::GgmlType::Q6_K => PipeId::MoeQ6K,
+                gguf::GgmlType::Q4_K => PipeId::MoeQ4K,
+                gguf::GgmlType::IQ4_XS => PipeId::MoeIq4,
                 outro => {
                     eprintln!("[plano] experts {outro:?} não têm matvec na GPU");
                     return Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT));
@@ -5068,6 +5556,8 @@ impl<'ctx> ResidentForward<'ctx> {
                 gguf::GgmlType::IQ3_XXS => PipeId::MoeAgrupadoIq3,
                 gguf::GgmlType::Q5_K => PipeId::MoeAgrupadoQ5K,
                 gguf::GgmlType::Q6_K => PipeId::MoeAgrupadoQ6K,
+                gguf::GgmlType::Q4_K => PipeId::MoeAgrupadoQ4K,
+                gguf::GgmlType::IQ4_XS => PipeId::MoeAgrupadoIq4,
                 outro => {
                     eprintln!("[plano] experts {outro:?} não têm kernel agrupado na GPU");
                     return Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT));
@@ -5965,18 +6455,23 @@ impl<'ctx> ResidentForward<'ctx> {
             return false;
         }
         let snap = st.snap.borrow();
-        let pares: Vec<(&Buf, &Buf)> = st
-            .aux
-            .iter()
-            .filter_map(|la| la.delta.as_ref())
-            .zip(snap.iter())
-            .flat_map(|(dn, (e, j))| [(&dn.estado, e), (&dn.janela, j)])
-            .collect();
+        let pares: Vec<(&Buf, &Buf)> = Self::recorrentes(st).into_iter().zip(snap.iter()).collect();
         if !self.copiar_bufs(&pares) {
             return false;
         }
         st.snap_len.set(Some(*st.len.borrow()));
         true
+    }
+
+    /// O estado que cada token reescreve e que por isso não volta atrás sozinho: o do delta-net
+    /// e a janela da convolução de cada camada linear, e o histórico da camada de n-gramas.
+    fn recorrentes<'s>(st: &'s ResidentState<'_>) -> Vec<&'s Buf> {
+        st.aux
+            .iter()
+            .filter_map(|la| la.delta.as_ref())
+            .flat_map(|dn| [&dn.estado, &dn.janela])
+            .chain(st.ple.iter().map(|p| &p.hist))
+            .collect()
     }
 
     /// Aloca os buffers do snapshot na primeira chamada. `false` se a VRAM não deu — e aí
@@ -5987,21 +6482,14 @@ impl<'ctx> ResidentForward<'ctx> {
             return true;
         }
         let d = &self.dev.device;
-        for la in &st.aux {
-            let Some(dn) = la.delta.as_ref() else {
-                continue;
-            };
-            let (Ok(e), Ok(j)) = (
-                Buf::device(self.ctx, self.phys(), d, dn.estado.size),
-                Buf::device(self.ctx, self.phys(), d, dn.janela.size),
-            ) else {
-                for (e, j) in snap.drain(..) {
-                    e.destroy(d);
-                    j.destroy(d);
+        for r in Self::recorrentes(st) {
+            let Ok(b) = Buf::device(self.ctx, self.phys(), d, r.size) else {
+                for b in snap.drain(..) {
+                    b.destroy(d);
                 }
                 return false;
             };
-            snap.push((e, j));
+            snap.push(b);
         }
         true
     }
@@ -6016,13 +6504,7 @@ impl<'ctx> ResidentForward<'ctx> {
             return false;
         };
         let snap = st.snap.borrow();
-        let pares: Vec<(&Buf, &Buf)> = st
-            .aux
-            .iter()
-            .filter_map(|la| la.delta.as_ref())
-            .zip(snap.iter())
-            .flat_map(|(dn, (e, j))| [(e, &dn.estado), (j, &dn.janela)])
-            .collect();
+        let pares: Vec<(&Buf, &Buf)> = snap.iter().zip(Self::recorrentes(st)).collect();
         if !self.copiar_bufs(&pares) {
             return false;
         }
@@ -6095,21 +6577,10 @@ impl<'ctx> ResidentForward<'ctx> {
             // histórico está no estado recorrente e na janela da convolução, que precisam
             // voltar a zero — é o que representa "contexto vazio" nesta arquitetura.
             let d = &self.dev.device;
-            let zerar: Vec<vk::Buffer> = st
-                .aux
-                .iter()
-                .filter_map(|la| la.delta.as_ref())
-                .flat_map(|dn| [dn.estado.buffer, dn.janela.buffer])
-                .collect();
+            let zerar = Self::recorrentes(st);
             if zerar.is_empty() {
                 return;
             }
-            let tamanhos: Vec<vk::DeviceSize> = st
-                .aux
-                .iter()
-                .filter_map(|la| la.delta.as_ref())
-                .flat_map(|dn| [dn.estado.size, dn.janela.size])
-                .collect();
             // GPU ociosa entre sequências; buffers criados por nós.
             let _ = d.device_wait_idle();
             let cb_info = vk::CommandBufferAllocateInfo {
@@ -6127,8 +6598,8 @@ impl<'ctx> ResidentForward<'ctx> {
                 ..Default::default()
             };
             if d.begin_command_buffer(cmd, &begin).is_ok() {
-                for (buf, size) in zerar.iter().zip(&tamanhos) {
-                    d.cmd_fill_buffer(cmd, *buf, 0, *size, 0);
+                for buf in &zerar {
+                    d.cmd_fill_buffer(cmd, buf.buffer, 0, buf.size, 0);
                 }
                 let _ = d.end_command_buffer(cmd);
                 let submit = vk::SubmitInfo {
@@ -6304,7 +6775,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 st.cfg.vocab
             }
         } else {
-            st.cfg.n_embd * n_tok
+            st.cfg.largura() * n_tok
         };
         // O mapa é persistente (feito uma vez na construção): `vkMapMemory`/`vkUnmapMemory`
         // a cada token são dois ioctls no caminho crítico, e o vocabulário do 32B faz esse
@@ -6433,6 +6904,10 @@ impl Drop for ResidentForward<'_> {
                 lq.ffn_gate.gpu.destroy(d);
                 lq.ffn_up.gpu.destroy(d);
                 lq.ffn_down.gpu.destroy(d);
+                for h in lq.hc.into_iter().flatten() {
+                    h.down.gpu.destroy(d);
+                    h.up.gpu.destroy(d);
+                }
                 if let Some(m) = lq.moe {
                     m.gate_exps.gpu.destroy(d);
                     m.up_exps.gpu.destroy(d);
@@ -6447,9 +6922,19 @@ impl Drop for ResidentForward<'_> {
                     b.destroy(d);
                 }
             }
-            for (estado, janela) in st.snap.borrow().iter() {
-                estado.destroy(d);
-                janela.destroy(d);
+            for b in st.snap.borrow().iter() {
+                b.destroy(d);
+            }
+            if let Some(h) = &st.hc {
+                h.lo.destroy(d);
+                h.gate.destroy(d);
+            }
+            for b in st.ple.iter().flat_map(PleBufs::bufs) {
+                b.destroy(d);
+            }
+            if let Some(h) = st.hc_final {
+                h.down.gpu.destroy(d);
+                h.up.gpu.destroy(d);
             }
             for la in st.aux {
                 la.attn_norm.destroy(d);

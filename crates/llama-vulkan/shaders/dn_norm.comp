@@ -6,6 +6,7 @@
 //   modo 0 (L2):    x / sqrt(sum(x^2) + eps)                  — em q e k, antes do delta net
 //   modo 1 (gated): rmsnorm(x, w) * silu(z)                   — na saida do delta net
 //   modo 2 (QK):    rmsnorm(x, w)                             — em q e k da atencao completa
+//   modo 3 (gated): rmsnorm(x, w) * sigmoid(z)                — o modo 1 no Qwen4
 //
 // Sao o mesmo esqueleto (uma reducao por cabeca, depois uma escala) e por isso dividem o
 // shader: um workgroup por cabeca, reducao no subgrupo.
@@ -55,6 +56,8 @@ void main() {
         if (pc.modo == 1u) {
             float z = z_buf.z[base + i];
             v *= w_buf.w[i] * (z / (1.0 + exp(-z)));  // peso da norma e SiLU do gate
+        } else if (pc.modo == 3u) {
+            v *= w_buf.w[i] / (1.0 + exp(-z_buf.z[base + i]));
         } else if (pc.modo == 2u) {
             v *= w_buf.w[i];
         }

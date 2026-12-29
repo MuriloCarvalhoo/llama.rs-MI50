@@ -48,6 +48,17 @@ pub struct GpuLayerRaw<'a> {
     pub ffn_up: QTensor<'a>,
     pub ffn_down: QTensor<'a>,
     pub moe: Option<MoeRaw<'a>>,
+    /// Hyper-connections do mixer e do FFN — só no Qwen4.
+    pub hc: Option<[HcRaw<'a>; 2]>,
+}
+
+/// Projeções de posto baixo de uma mistura de hyper-connections: `down` leva os `n_hc`
+/// streams ao posto (com `n_hc` linhas a mais, o peso com que a saída volta a cada stream —
+/// menos na mistura final) e `up` traz o gate de volta.
+#[derive(Clone, Copy)]
+pub struct HcRaw<'a> {
+    pub down: QTensor<'a>,
+    pub up: QTensor<'a>,
 }
 
 /// Experts roteados de uma camada MoE: tensores 3D com um expert depois do outro —
@@ -89,6 +100,12 @@ impl<'a> GpuLayerRaw<'a> {
             + self.ffn_up.bytes.len()
             + self.ffn_down.bytes.len()
             + moe
+            + self
+                .hc
+                .iter()
+                .flatten()
+                .map(|h| h.down.bytes.len() + h.up.bytes.len())
+                .sum::<usize>()
     }
 
     /// Atalho para as camadas densas, onde o mixer é sempre atenção.
@@ -119,6 +136,8 @@ impl<'a> GpuLayerRaw<'a> {
 pub struct GpuRawWeights<'a> {
     pub layers: Vec<GpuLayerRaw<'a>>,
     pub output: QTensor<'a>,
+    /// Mistura final do Qwen4, no lugar da norma de saída.
+    pub hc_final: Option<HcRaw<'a>>,
     /// Bloco de multi-token prediction, quando o modelo traz um. `None` no resto.
     pub mtp: Option<MtpRaw<'a>>,
 }
@@ -161,10 +180,11 @@ impl<'a> GpuRawWeights<'a> {
                 GgmlType::Q4_K => (256, 144),
                 GgmlType::Q3_K => (256, 110),
                 GgmlType::IQ3_XXS => (256, 98),
+                GgmlType::IQ4_XS => (256, 136),
                 other => {
                     return Err(ModelError::Gpu(format!(
                         "tensor {name} é {other:?} — a GPU só tem shader para Q8_0, Q3_K, Q4_K, \
-                         Q5_K, Q6_K e IQ3_XXS"
+                         Q5_K, Q6_K, IQ3_XXS e IQ4_XS"
                     )));
                 }
             };
@@ -190,8 +210,30 @@ impl<'a> GpuRawWeights<'a> {
             })
         };
 
+        // Linhas `ini..ini + n` de um tensor de `total` linhas: o Qwen4 junta num só as
+        // matrizes que leem a mesma entrada, e separá-las é só fatiar os bytes.
+        let fatia = |t: &QTensor<'a>, total: usize, ini: usize, n: usize| {
+            let linha = t.bytes.len() / total;
+            t.bytes
+                .get(linha * ini..linha * (ini + n))
+                .map(|bytes| QTensor { ty: t.ty, bytes })
+                .ok_or(ModelError::Overflow)
+        };
+        let hc = |down: &str, up: &str, extra: usize| -> Result<Option<HcRaw<'a>>, ModelError> {
+            cfg.qwen4
+                .as_ref()
+                .map(|q| {
+                    let largo = q.n_hc * cfg.n_embd;
+                    Ok(HcRaw {
+                        down: read(down, largo, q.hc_rank + extra)?,
+                        up: read(up, q.hc_rank, largo)?,
+                    })
+                })
+                .transpose()
+        };
         // No MoE o FFN denso da camada é o expert compartilhado.
         let shexp = if cfg.moe.is_some() { "_shexp" } else { "" };
+        let n_hc = cfg.qwen4.as_ref().map_or(0, |q| q.n_hc);
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
             let p = |s: &str| format!("blk.{l}.{s}");
@@ -199,9 +241,20 @@ impl<'a> GpuRawWeights<'a> {
             let mixer = if let (true, Some(dn)) = (linear, cfg.delta_net.as_ref()) {
                 let key_dim = dn.d_state * dn.n_k_heads;
                 let value_dim = dn.head_v_dim() * dn.n_v_heads;
+                let qkv = key_dim * 2 + value_dim;
+                let (attn_qkv, attn_gate) = if cfg.qwen4.is_some() {
+                    let total = qkv + value_dim;
+                    let t = read(&p("attn_qkv_gate.weight"), cfg.n_embd, total)?;
+                    (fatia(&t, total, 0, qkv)?, fatia(&t, total, qkv, value_dim)?)
+                } else {
+                    (
+                        read(&p("attn_qkv.weight"), cfg.n_embd, qkv)?,
+                        read(&p("attn_gate.weight"), cfg.n_embd, value_dim)?,
+                    )
+                };
                 MixerRaw::Delta {
-                    attn_qkv: read(&p("attn_qkv.weight"), cfg.n_embd, key_dim * 2 + value_dim)?,
-                    attn_gate: read(&p("attn_gate.weight"), cfg.n_embd, value_dim)?,
+                    attn_qkv,
+                    attn_gate,
                     ssm_out: read(&p("ssm_out.weight"), value_dim, cfg.n_embd)?,
                 }
             } else {
@@ -245,8 +298,24 @@ impl<'a> GpuRawWeights<'a> {
                     }),
                     None => None,
                 },
+                hc: match (
+                    hc(
+                        &p("hc_attn_down_inject.weight"),
+                        &p("hc_attn_up.weight"),
+                        n_hc,
+                    )?,
+                    hc(
+                        &p("hc_ffn_down_inject.weight"),
+                        &p("hc_ffn_up.weight"),
+                        n_hc,
+                    )?,
+                ) {
+                    (Some(a), Some(b)) => Some([a, b]),
+                    _ => None,
+                },
             });
         }
+        let hc_final = hc("output_hc_down.weight", "output_hc_up.weight", 0)?;
         let output = read("output.weight", cfg.n_embd, cfg.vocab)?;
 
         // Bloco MTP. `cfg.n_layer` já desconta os `nextn_predict_layers`, então esse índice
@@ -282,6 +351,7 @@ impl<'a> GpuRawWeights<'a> {
                     ffn_up: read(&p("ffn_up.weight"), cfg.n_embd, cfg.n_ff)?,
                     ffn_down: read(&p("ffn_down.weight"), cfg.n_ff, cfg.n_embd)?,
                     moe: None,
+                    hc: None,
                 },
             })
         } else {
@@ -290,6 +360,7 @@ impl<'a> GpuRawWeights<'a> {
         Ok(Self {
             layers,
             output,
+            hc_final,
             mtp,
         })
     }
@@ -374,6 +445,29 @@ pub struct GpuAuxWeights<'a> {
     pub freq_table: Vec<f32>,  // [rope_dim/2]
     /// Auxiliares f32 do bloco MTP, quando existe. Ver [`MtpRaw`].
     pub mtp: Option<MtpAux>,
+    /// Pesos da camada de n-gramas do Qwen4.
+    pub ple: Option<PleAux>,
+    /// A tabela em disco. Quem carrega o modelo a abre ([`crate::PleTabela::abrir`]), porque
+    /// ela fica noutra parte do arquivo.
+    pub ple_tabela: Option<crate::PleTabela>,
+}
+
+/// Pesos f32 da camada de n-gramas (PLE): `largo = n_hc * n_embd`.
+pub struct PleAux {
+    pub key: Vec<f32>,        // [largo][n_embd]
+    pub value: Vec<f32>,      // [n_embd][n_embd]
+    pub norm_key: Vec<f32>,   // [largo]
+    pub norm_query: Vec<f32>, // [largo]
+    pub norm_conv: Vec<f32>,  // [largo]
+    pub conv: Vec<f32>,       // [largo][kernel]
+}
+
+/// Pesos f32 do indexer da atenção esparsa de uma camada.
+pub struct IndexerAux {
+    pub q_proj: Vec<f32>, // [n_head * dim][n_embd]
+    pub k_proj: Vec<f32>, // [dim][n_embd]
+    pub q_norm: Vec<f32>, // [dim]
+    pub k_norm: Vec<f32>, // [dim]
 }
 
 /// Pesos f32 do bloco de multi-token prediction.
@@ -389,7 +483,8 @@ pub struct MtpAux {
 
 /// Pesos auxiliares f32 por camada.
 pub struct AuxLayer {
-    pub attn_norm: Vec<f32>,      // [n_embd]
+    /// No Qwen4 estas duas são por stream: [n_hc * n_embd].
+    pub attn_norm: Vec<f32>, // [n_embd]
     pub ffn_norm: Vec<f32>,       // [n_embd]
     pub q_bias: Option<Vec<f32>>, // [n_embd]
     pub k_bias: Option<Vec<f32>>, // [kv_dim]
@@ -403,6 +498,8 @@ pub struct AuxLayer {
     /// ([n_embd]) anexado como última linha — o gate do expert compartilhado sai do mesmo
     /// matvec do roteador.
     pub roteador: Option<Vec<f32>>,
+    /// `Some` nas camadas de atenção do Qwen4.
+    pub indexer: Option<IndexerAux>,
 }
 
 /// Pesos f32 de uma camada de atenção linear (gated delta net).
@@ -567,6 +664,8 @@ impl<'a> GpuAuxWeights<'a> {
             }
             Ok(v)
         };
+        // Largura das normas da camada: uma por stream residual.
+        let largo = cfg.qwen4.as_ref().map_or(1, |q| q.n_hc) * cfg.n_embd;
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
@@ -591,12 +690,24 @@ impl<'a> GpuAuxWeights<'a> {
             let delta = match (linear, dn) {
                 (true, Some(d)) => {
                     let conv_dim = d.d_state * d.n_k_heads * 2 + d.head_v_dim() * d.n_v_heads;
+                    let n = cfg.n_embd * d.n_v_heads;
+                    let (alpha, beta) = if cfg.qwen4.is_some() {
+                        // As linhas de beta e depois as de alpha, num tensor só.
+                        let mut beta = f32s(&p("ssm_beta_alpha.weight"), 2 * n)?;
+                        let alpha = beta.split_off(n);
+                        (alpha, beta)
+                    } else {
+                        (
+                            f32s(&p("ssm_alpha.weight"), n)?,
+                            f32s(&p("ssm_beta.weight"), n)?,
+                        )
+                    };
                     Some(DeltaAux {
                         conv1d: f32s(&p("ssm_conv1d.weight"), d.d_conv * conv_dim)?,
                         a: f32s(&p("ssm_a"), d.n_v_heads)?,
                         dt_bias: f32s(&p("ssm_dt.bias"), d.n_v_heads)?,
-                        alpha: f32s(&p("ssm_alpha.weight"), cfg.n_embd * d.n_v_heads)?,
-                        beta: f32s(&p("ssm_beta.weight"), cfg.n_embd * d.n_v_heads)?,
+                        alpha,
+                        beta,
                         norm: f32s(&p("ssm_norm.weight"), d.head_v_dim())?,
                     })
                 }
@@ -610,9 +721,26 @@ impl<'a> GpuAuxWeights<'a> {
                 }
                 None => None,
             };
+            let indexer = match &cfg.qwen4 {
+                Some(q) if !linear => {
+                    let (i, e) = (&q.indexer, cfg.n_embd);
+                    Some(IndexerAux {
+                        q_proj: f32s(&p("indexer.q_proj.weight"), i.n_head * i.dim * e)?,
+                        k_proj: f32s(&p("indexer.k_proj.weight"), i.dim * e)?,
+                        q_norm: f32s(&p("indexer.q_norm.weight"), i.dim)?,
+                        k_norm: f32s(&p("indexer.k_norm.weight"), i.dim)?,
+                    })
+                }
+                _ => None,
+            };
+            let (norma1, norma2) = if cfg.qwen4.is_some() {
+                (p("hc_attn_norm.weight"), p("hc_ffn_norm.weight"))
+            } else {
+                (p("attn_norm.weight"), segunda_norma)
+            };
             layers.push(AuxLayer {
-                attn_norm: f32s(&p("attn_norm.weight"), cfg.n_embd)?,
-                ffn_norm: f32s(&segunda_norma, cfg.n_embd)?,
+                attn_norm: f32s(&norma1, largo)?,
+                ffn_norm: f32s(&norma2, largo)?,
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
@@ -620,6 +748,7 @@ impl<'a> GpuAuxWeights<'a> {
                 k_norm,
                 delta,
                 roteador,
+                indexer,
             });
         }
 
@@ -662,11 +791,28 @@ impl<'a> GpuAuxWeights<'a> {
                         .transpose()?,
                     delta: None,
                     roteador: None,
+                    indexer: None,
                 },
             })
         } else {
             None
         };
+
+        let ple = cfg
+            .qwen4
+            .as_ref()
+            .map(|q| {
+                let p = |s: &str| format!("blk.{}.ple_{s}.weight", q.ple.camada);
+                Ok::<_, ModelError>(PleAux {
+                    key: f32s(&p("key"), largo * cfg.n_embd)?,
+                    value: f32s(&p("value"), cfg.n_embd * cfg.n_embd)?,
+                    norm_key: f32s(&p("norm_key"), largo)?,
+                    norm_query: f32s(&p("norm_query"), largo)?,
+                    norm_conv: f32s(&p("norm_conv"), largo)?,
+                    conv: f32s(&p("conv1d"), largo * q.ple.kernel)?,
+                })
+            })
+            .transpose()?;
 
         // A tabela de embedding fica quantizada: dequantizá-la inteira custaria 5,1 GB de
         // RAM no vocabulário do Qwen3.8 para que cada token leia uma linha. Ver `TokenEmbd`.
@@ -682,9 +828,15 @@ impl<'a> GpuAuxWeights<'a> {
         Ok(Self {
             token_embd: TokenEmbd::nova(te.ggml_type, te_bytes, cfg.n_embd)?,
             layers,
-            output_norm: f32s("output_norm.weight", cfg.n_embd)?,
+            output_norm: if cfg.qwen4.is_some() {
+                f32s("output_hc_norm.weight", largo)?
+            } else {
+                f32s("output_norm.weight", cfg.n_embd)?
+            },
             freq_table,
             mtp,
+            ple,
+            ple_tabela: None,
         })
     }
 }
@@ -1057,6 +1209,7 @@ impl Model<'_> {
                 k_norm: None,
                 delta: None,
                 roteador: None,
+                indexer: None,
             });
         }
         Ok(GpuAuxWeights {
@@ -1067,6 +1220,8 @@ impl Model<'_> {
             // Este caminho parte do `Model` denso, que não carrega bloco MTP; quem lê o
             // bloco é `GpuAuxWeights::from_gguf`.
             mtp: None,
+            ple: None,
+            ple_tabela: None,
         })
     }
 
@@ -1501,6 +1656,7 @@ mod tests {
             eos_id: 3,
             delta_net: None,
             moe: None,
+            qwen4: None,
             n_layer_nextn: 0,
             add_bos: false,
         }
