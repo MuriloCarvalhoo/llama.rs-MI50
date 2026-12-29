@@ -560,13 +560,18 @@ fn qsa_ligada() -> bool {
 /// Blocos por workgroup do `qsa_score.comp`.
 const QSA_BLOCOS_POR_WG: u32 = 32;
 
+/// Posições no anel do `qsa_pool.comp`: as 3 de um bloco aberto mais as duas janelas que o MTP
+/// pode desfazer cabem sem uma apagar a outra.
+const QSA_ANEL: usize = 16;
+const _: () = assert!(QSA_ANEL >= QSA_POOL - 1 + 2 * VERIFY_TOK);
+
 /// Indexer da atenção esparsa de uma camada.
 pub(crate) struct IndexerBufs {
     pub q_proj: Buf,
     pub k_proj: Buf,
     pub q_norm: Buf,
     pub k_norm: Buf,
-    /// Chaves cruas das 4 últimas posições (estado recorrente): [pool][dim].
+    /// Chaves cruas das últimas posições (estado recorrente): [`QSA_ANEL`][dim].
     pub anel: Buf,
     /// Chave de cada bloco do contexto, em f16: [ctx / pool][dim].
     pub chaves: Buf,
@@ -654,6 +659,16 @@ impl MtpQwen4 {
             &self.b_hn,
         ]
     }
+}
+
+/// O que permite à primeira GPU processar a janela seguinte do MTP antes de a segunda
+/// conferir a atual: o verify adiantado sobrescreve os snapshots do anterior, então eles e o
+/// estado de depois da janela inteira ficam guardados aqui.
+pub(crate) struct Adiantamento {
+    bufs: Vec<Buf>,
+    guardar: vk::CommandBuffer,
+    /// `voltar[i]`: desfaz a janela adiantada e mantém `i + 1` tokens da anterior.
+    voltar: Vec<vk::CommandBuffer>,
 }
 
 /// Ativações das hyper-connections.
@@ -1444,6 +1459,8 @@ pub(crate) struct ResidentState<'w> {
     /// conteúdo é estático (origem, destino e tamanho não mudam), então a rejeição custa
     /// só um submit. `None` sem MTP ou sem camada de atenção linear.
     pub rollback_cmds: Vec<vk::CommandBuffer>,
+    /// Só no primeiro shard do layer split com MTP — ver [`Adiantamento`].
+    pub adiantamento: Option<Adiantamento>,
     pub token_cmd: vk::CommandBuffer,
     /// Command buffers de reserva do bloco de prefill, um por camada de atenção do plano
     /// do bloco: o bloco vai em vários submits (ver `cortar_submit`), e cada um precisa do
@@ -1628,6 +1645,8 @@ pub struct ResidentForward<'ctx> {
     pstate: Option<crate::pstate::Pstate>,
     /// Há um passo submetido e ainda não aguardado (entre `iniciar` e `concluir`).
     em_voo: std::cell::Cell<bool>,
+    /// Command buffer gravado e ainda não submetido.
+    cmd_gravado: std::cell::Cell<Option<vk::CommandBuffer>>,
     /// Quando o passo em voo foi submetido — só para o perfil de host.
     t_submit: std::cell::Cell<Option<std::time::Instant>>,
     /// Stream residual recebida direto da GPU anterior, na VRAM **desta** (ver `p2p.rs`).
@@ -2101,6 +2120,7 @@ impl<'ctx> ResidentForward<'ctx> {
             state: None,
             pstate: None,
             em_voo: std::cell::Cell::new(false),
+            cmd_gravado: std::cell::Cell::new(None),
             t_submit: std::cell::Cell::new(None),
             p2p_entrada: None,
             p2p_saida: None,
@@ -2432,7 +2452,7 @@ impl<'ctx> ResidentForward<'ctx> {
                                 k_proj: mk(&mut upl, &i.k_proj)?,
                                 q_norm: mk(&mut upl, &i.q_norm)?,
                                 k_norm: mk(&mut upl, &i.k_norm)?,
-                                anel: Buf::device(ctx, phys, d, (QSA_POOL * 128 * 4) as u64)?,
+                                anel: Buf::device(ctx, phys, d, (QSA_ANEL * 128 * 4) as u64)?,
                                 chaves: Buf::device(ctx, phys, d, (blocos * 128 * 2) as u64)?,
                             })
                         }
@@ -2791,6 +2811,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 mtp_plan: Vec::new(),
                 mtp_barreiras: Vec::new(),
                 rollback_cmds: Vec::new(),
+                adiantamento: None,
                 token_cmd,
                 lote_cmds: Vec::new(),
                 token_fence,
@@ -2914,6 +2935,7 @@ impl<'ctx> ResidentForward<'ctx> {
             }
         }
         me.gravar_rollback()?;
+        me.preparar_adiantamento()?;
         // Com tudo alocado, a margem vira garantia: a GPU do monitor fica com 2 GiB livres e
         // a outra com 500 MiB, ou a carga falha e o `Drop` devolve a VRAM. Sem
         // `VK_EXT_memory_budget` não há o que medir.
@@ -2932,6 +2954,129 @@ impl<'ctx> ResidentForward<'ctx> {
             .as_deref()
             .and_then(|pci| crate::pstate::Pstate::novo(pci, &format!("GPU{}", me.phys_idx)));
         Ok(me)
+    }
+
+    /// Aloca e grava o [`Adiantamento`]. `LLAMA_RS_ADIANTAR=0` desliga, para comparar.
+    fn preparar_adiantamento(&mut self) -> Result<(), MatmulError> {
+        let ligado = std::env::var("LLAMA_RS_ADIANTAR").map_or(true, |v| v != "0");
+        let Some(st) = self.state.as_ref() else {
+            return Ok(());
+        };
+        if !ligado || st.cfg.shard.is_last() || st.rollback_cmds.is_empty() {
+            return Ok(());
+        }
+        // Por buffer de estado: o vivo e os snapshots dele dentro da janela.
+        let mut estados: Vec<(&Buf, &[Buf])> = Vec::new();
+        for dn in st.aux.iter().filter_map(|la| la.delta.as_ref()) {
+            estados.push((&dn.estado, &dn.estado_snap));
+            estados.push((&dn.janela, &dn.janela_snap));
+        }
+        estados.extend(st.ple.iter().map(|p| (&p.hist, p.hist_snap.as_slice())));
+
+        let d = &self.dev.device;
+        let mut bufs = Vec::new();
+        let mut guardar = Vec::new();
+        let mut voltar: Vec<Vec<_>> = vec![Vec::new(); VERIFY_TOK];
+        for (vivo, snaps) in estados {
+            let primeiro = bufs.len();
+            for origem in snaps.iter().chain([vivo]) {
+                let copia = Buf::device(self.ctx, self.phys(), d, vivo.size)?;
+                guardar.push((origem.buffer, copia.buffer, vivo.size));
+                bufs.push(copia);
+            }
+            for (manter, lista) in voltar.iter_mut().enumerate() {
+                lista.push((bufs[primeiro + manter].buffer, vivo.buffer, vivo.size));
+            }
+        }
+        let guardar = self.gravar_copias(&guardar)?;
+        let voltar = voltar
+            .iter()
+            .map(|c| self.gravar_copias(c))
+            .collect::<Result<_, _>>()?;
+        if let Some(st) = self.state.as_mut() {
+            st.adiantamento = Some(Adiantamento {
+                bufs,
+                guardar,
+                voltar,
+            });
+        }
+        Ok(())
+    }
+
+    /// Command buffer reutilizável com as cópias `(origem, destino, bytes)`, entre barreiras.
+    fn gravar_copias(
+        &self,
+        copias: &[(vk::Buffer, vk::Buffer, vk::DeviceSize)],
+    ) -> Result<vk::CommandBuffer, MatmulError> {
+        let d = &self.dev.device;
+        let info = vk::CommandBufferAllocateInfo {
+            command_pool: self.dev.cmd_pool,
+            level: vk::CommandBufferLevel::PRIMARY,
+            command_buffer_count: 1,
+            ..Default::default()
+        };
+        let cmd = d.allocate_command_buffers(&info)?[0];
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
+        self.full_barrier(cmd);
+        for &(src, dst, size) in copias {
+            let region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size,
+            };
+            d.cmd_copy_buffer(cmd, src, dst, &[region]);
+        }
+        self.full_barrier(cmd);
+        d.end_command_buffer(cmd)?;
+        Ok(cmd)
+    }
+
+    pub(crate) fn cabem(&self, posicoes: usize) -> bool {
+        self.state.as_ref().is_some_and(|st| posicoes <= st.cfg.ctx)
+    }
+
+    pub(crate) fn pode_adiantar(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|st| st.adiantamento.is_some())
+    }
+
+    /// Guarda o estado de depois do verify concluído; o próximo submit já é o da janela
+    /// adiantada.
+    pub(crate) fn guardar_para_adiantar(&self) -> Result<(), MatmulError> {
+        let Some(ad) = self.state.as_ref().and_then(|st| st.adiantamento.as_ref()) else {
+            return Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+        };
+        let submit = vk::SubmitInfo {
+            command_buffer_count: 1,
+            p_command_buffers: &ad.guardar,
+            ..Default::default()
+        };
+        let d = &self.dev.device;
+        d.queue_submit(self.dev.queue, &[submit], vk::Fence::null())?;
+        Ok(())
+    }
+
+    /// Desfaz a janela adiantada e deixa `manter` tokens da anterior, que começa em `pos0`.
+    pub(crate) fn voltar_adiantada(&self, manter: usize, pos0: usize) -> Result<(), MatmulError> {
+        let faltando = || MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        self.aguardar_pendente();
+        let st = self.state.as_ref().ok_or_else(faltando)?;
+        let cmd = manter
+            .checked_sub(1)
+            .and_then(|i| st.adiantamento.as_ref()?.voltar.get(i))
+            .ok_or_else(faltando)?;
+        let submit = vk::SubmitInfo {
+            command_buffer_count: 1,
+            p_command_buffers: cmd,
+            ..Default::default()
+        };
+        let d = &self.dev.device;
+        d.reset_fences(&[st.token_fence])?;
+        d.queue_submit(self.dev.queue, &[submit], st.token_fence)?;
+        self.espera_fence(st)?;
+        *st.len.borrow_mut() = pos0 + manter;
+        Ok(())
     }
 
     /// Grava, uma vez, os command buffers que restauram os snapshots do estado
@@ -6102,10 +6247,14 @@ impl<'ctx> ResidentForward<'ctx> {
             PushSpec::KvPack { slot: 0, n_tok: nt },
         )?);
         plan.push(entre(&m.b_h, linha, &st.b_x, 0, linha * u64::from(nt)));
-        // Depois de um verify quem escolhe o último aceito é a proposta seguinte.
-        if modo != Modo::Verify {
-            plan.push(entre(&m.b_h, linha * u64::from(nt), &m.b_h, 0, linha));
-        }
+        // Depois de um verify quem escolhe o último aceito é a proposta seguinte; se a janela
+        // que vem já está adiantada não há proposta, e o anterior dela é o último desta.
+        let destino = if modo == Modo::Verify {
+            &m.h_prev
+        } else {
+            &m.b_h
+        };
+        plan.push(entre(&m.b_h, linha * u64::from(nt), destino, 0, linha));
         Ok(plan)
     }
 
@@ -7110,6 +7259,18 @@ impl<'ctx> ResidentForward<'ctx> {
         pos0: usize,
         x_in: Option<&[f32]>,
     ) -> Result<Vec<f32>, MatmulError> {
+        self.gravar_verify(tokens, pos0, x_in)?;
+        self.submeter()?;
+        self.concluir_verify(pos0)
+    }
+
+    /// Primeira parte de [`Self::verify_shard`]: só grava, para [`Self::submeter`].
+    pub(crate) fn gravar_verify(
+        &self,
+        tokens: &[u32; VERIFY_TOK],
+        pos0: usize,
+        x_in: Option<&[f32]>,
+    ) -> Result<(), MatmulError> {
         let st = self
             .state
             .as_ref()
@@ -7117,9 +7278,15 @@ impl<'ctx> ResidentForward<'ctx> {
         if st.plan_verify.is_empty() || pos0 + VERIFY_TOK > st.cfg.ctx {
             return Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT));
         }
-        let pos = pos0 + VERIFY_TOK - 1;
-        let out = self.record_and_submit(tokens, pos, x_in, Modo::Verify)?;
-        *st.len.borrow_mut() = pos + 1;
+        self.gravar(tokens, pos0 + VERIFY_TOK - 1, x_in, Modo::Verify)
+    }
+
+    /// Espera o verify submetido e devolve a saída do shard.
+    pub(crate) fn concluir_verify(&self, pos0: usize) -> Result<Vec<f32>, MatmulError> {
+        let out = self.concluir(VERIFY_TOK, Modo::Verify)?;
+        if let Some(st) = self.state.as_ref() {
+            *st.len.borrow_mut() = pos0 + VERIFY_TOK;
+        }
         Ok(out)
     }
 
@@ -7591,12 +7758,23 @@ impl<'ctx> ResidentForward<'ctx> {
         x_in: Option<&[f32]>,
         modo: Modo,
     ) -> Result<(), MatmulError> {
+        self.gravar(tokens, pos, x_in, modo)?;
+        self.submeter()
+    }
+
+    /// Grava o command buffer do passo; quem o põe na fila é [`Self::submeter`].
+    fn gravar(
+        &self,
+        tokens: &[u32],
+        pos: usize,
+        x_in: Option<&[f32]>,
+        modo: Modo,
+    ) -> Result<(), MatmulError> {
         let st = self
             .state
             .as_ref()
             .ok_or(MatmulError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
         let d = &self.dev.device;
-        let dev = &self.dev;
         let cmd = st.token_cmd;
 
         // pool RESET_COMMAND_BUFFER; cmd não está em uso (fence do token anterior aguardado).
@@ -7614,7 +7792,18 @@ impl<'ctx> ResidentForward<'ctx> {
         let cmd = self.record_token(cmd, tokens, pos, x_in, modo)?;
         // cmd em gravação.
         d.end_command_buffer(cmd)?;
-        let t_rec = t0.elapsed();
+        if let Some(pf) = &st.prof {
+            pf.host.borrow_mut()[0] += t0.elapsed().as_nanos() as u64;
+        }
+        self.cmd_gravado.set(Some(cmd));
+        Ok(())
+    }
+
+    pub(crate) fn submeter(&self) -> Result<(), MatmulError> {
+        let vazio = || MatmulError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED);
+        let st = self.state.as_ref().ok_or_else(vazio)?;
+        let cmd = self.cmd_gravado.take().ok_or_else(vazio)?;
+        let d = &self.dev.device;
         let t1 = std::time::Instant::now();
 
         let submit = vk::SubmitInfo {
@@ -7624,12 +7813,9 @@ impl<'ctx> ResidentForward<'ctx> {
         };
         // fence resetado antes do submit; cmd válido.
         d.reset_fences(&[st.token_fence])?;
-        d.queue_submit(dev.queue, &[submit], st.token_fence)?;
+        d.queue_submit(self.dev.queue, &[submit], st.token_fence)?;
         self.em_voo.set(true);
         self.t_submit.set(Some(t1));
-        if let Some(pf) = &st.prof {
-            pf.host.borrow_mut()[0] += t_rec.as_nanos() as u64;
-        }
         Ok(())
     }
 
@@ -7947,6 +8133,13 @@ impl Drop for ResidentForward<'_> {
             pesos_mem.cleanup(d);
             // token_cmd/token_fence criados por nós; GPU ociosa.
             d.free_command_buffers(self.dev.cmd_pool, &[st.token_cmd]);
+            if let Some(ad) = &st.adiantamento {
+                d.free_command_buffers(self.dev.cmd_pool, &[ad.guardar]);
+                d.free_command_buffers(self.dev.cmd_pool, &ad.voltar);
+                for b in &ad.bufs {
+                    b.destroy(d);
+                }
+            }
             if !st.rollback_cmds.is_empty() {
                 d.free_command_buffers(self.dev.cmd_pool, &st.rollback_cmds);
             }

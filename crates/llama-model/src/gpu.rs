@@ -640,6 +640,13 @@ pub trait GpuResidentDecode {
         Err(ModelError::Gpu("backend sem plano de verify".into()))
     }
 
+    /// As propostas que o backend já começou a processar para depois de `token` em `pos`, se o
+    /// último `decode_verify` adiantou essa janela. Quem as usa não chama `propor_mtp`.
+    fn adiantada(&self, token: u32, pos: usize) -> Option<[u32; VERIFY_TOK - 1]> {
+        let _ = (token, pos);
+        None
+    }
+
     /// Desfaz os tokens rejeitados do último `decode_verify`, mantendo os `manter`
     /// primeiros (1 quando a 1ª proposta falhou, 2 quando só a encadeada falhou):
     /// restaura o snapshot do estado recorrente tirado depois do token `manter - 1` e
@@ -1091,8 +1098,13 @@ pub fn passo_mtp(
     pos: usize,
     vocab: usize,
 ) -> Result<PassoMtp, ModelError> {
-    let p1 = gpu.propor_mtp(token, hidden)?;
-    let p2 = gpu.propor_mtp(p1, HIDDEN_CABECA)?;
+    let [p1, p2] = match gpu.adiantada(token, pos) {
+        Some(propostas) => propostas,
+        None => {
+            let p1 = gpu.propor_mtp(token, hidden)?;
+            [p1, gpu.propor_mtp(p1, HIDDEN_CABECA)?]
+        }
+    };
     let logits = gpu.decode_verify(&[token, p1, p2], pos)?;
     let fatia = |i: usize| -> Result<&[f32], ModelError> {
         logits

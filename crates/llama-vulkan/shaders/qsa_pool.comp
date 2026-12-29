@@ -6,17 +6,19 @@
 // completa.
 //
 //   modo 0: chave[b] = rope(rmsnorm(média das 4 chaves cruas) * w, posição da primeira)
-//   modo 1: guarda em `anel[p % 4]` as chaves cruas das últimas posições do passo
+//   modo 1: guarda em `anel[p % ANEL]` as chaves cruas das últimas posições do passo
 //
-// Os membros de um bloco podem vir de passos anteriores: o anel tem as 4 últimas posições. Os
-// dois modos são dispatches separados porque o primeiro lê o anel que o segundo reescreve.
+// Os membros de um bloco podem vir de passos anteriores, e daí o anel. Ele é maior que um bloco
+// porque o MTP desfaz posições: com 4, a chave de uma proposta recusada apagava a de uma
+// posição aceita do bloco ainda aberto. Os dois modos são dispatches separados porque o primeiro lê o anel que o segundo reescreve.
 
 layout(local_size_x = 64) in;
 const uint POOL = 4u;
+const uint ANEL = 16u;   // >= 3 + duas janelas do MTP
 const uint DIM = 128u;
 
 layout(set = 0, binding = 0) readonly buffer KBuf { float k[]; } kb;     // [n_tok][DIM], cruas
-layout(set = 0, binding = 1) buffer ABuf { float a[]; } ab;              // [POOL][DIM]
+layout(set = 0, binding = 1) buffer ABuf { float a[]; } ab;              // [ANEL][DIM]
 layout(set = 0, binding = 2) readonly buffer WBuf { float w[]; } wb;     // [DIM]
 layout(set = 0, binding = 3) readonly buffer FBuf { float f[]; } fb;     // [32]
 layout(set = 0, binding = 4) writeonly buffer CBuf { uint c[]; } cb;     // f16: [blocos][DIM / 2]
@@ -37,7 +39,7 @@ void main() {
         uint p = pc.total_len - n + gl_WorkGroupID.x;
         for (uint i = 0u; i < 2u; i++) {
             uint d = lane + 64u * i;
-            ab.a[(p % POOL) * DIM + d] = kb.k[(p - pos0) * DIM + d];
+            ab.a[(p % ANEL) * DIM + d] = kb.k[(p - pos0) * DIM + d];
         }
         return;
     }
@@ -48,7 +50,7 @@ void main() {
         uint p = b * POOL + m;
         for (uint i = 0u; i < 2u; i++) {
             uint d = lane + 64u * i;
-            v[i] += p < pos0 ? ab.a[m * DIM + d] : kb.k[(p - pos0) * DIM + d];
+            v[i] += p < pos0 ? ab.a[(p % ANEL) * DIM + d] : kb.k[(p - pos0) * DIM + d];
         }
     }
     v /= float(POOL);

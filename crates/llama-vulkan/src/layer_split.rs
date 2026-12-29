@@ -13,11 +13,20 @@
 use crate::device::VulkanContext;
 use crate::matmul::MatmulError;
 use crate::resident_forward::{ResidentForward, Shard};
-use llama_model::{GpuAuxWeights, GpuRawWeights, LlamaConfig};
+use llama_model::{GpuAuxWeights, GpuRawWeights, HIDDEN_CABECA, LlamaConfig, VERIFY_TOK};
+use std::cell::RefCell;
 
 /// Decode dividido por camadas entre N GPUs.
 pub struct LayerSplitForward<'ctx> {
     shards: Vec<ResidentForward<'ctx>>,
+    /// A janela do MTP que a primeira GPU já está processando — ver `decode_verify`.
+    adiantada: RefCell<Option<Adiantada>>,
+}
+
+/// Janela proposta pela cabeça MTP enquanto a anterior ainda era conferida.
+struct Adiantada {
+    tokens: [u32; VERIFY_TOK],
+    pos0: usize,
 }
 
 impl<'ctx> LayerSplitForward<'ctx> {
@@ -167,7 +176,10 @@ impl<'ctx> LayerSplitForward<'ctx> {
         {
             eprintln!("[gpu] sem P2P entre as GPUs ({e}); a stream residual passa pela RAM");
         }
-        Ok(Self { shards })
+        Ok(Self {
+            shards,
+            adiantada: RefCell::new(None),
+        })
     }
 
     /// O que o shard seguinte recebe por parâmetro: nada, se a saída já foi por P2P.
@@ -175,11 +187,66 @@ impl<'ctx> LayerSplitForward<'ctx> {
         (!shard.envia_por_p2p()).then_some(saida)
     }
 
+    /// Se há janela adiantada, desfaz e volta ao estado de depois da anterior inteira.
+    fn descartar_adiantada(&self) -> Result<(), MatmulError> {
+        match (self.adiantada.take(), self.shards.first()) {
+            (Some(ad), Some(a)) => a.voltar_adiantada(VERIFY_TOK, ad.pos0 - VERIFY_TOK),
+            _ => Ok(()),
+        }
+    }
+
+    /// Verify com a primeira GPU uma janela à frente: enquanto ela processa a janela atual a
+    /// segunda propõe os três tokens seguintes, e enquanto a segunda confere a atual a
+    /// primeira já processa a proposta. Se tudo for aceito, o próximo verify só precisa da
+    /// segunda metade.
+    fn verify_adiantando(
+        &self,
+        [a, b]: [&ResidentForward<'ctx>; 2],
+        tokens: &[u32; VERIFY_TOK],
+        pos0: usize,
+    ) -> Result<Vec<f32>, MatmulError> {
+        a.usar_slot_p2p(0);
+        a.gravar_verify(tokens, pos0, None)?;
+        a.submeter()?;
+        let mut prox = [0; VERIFY_TOK];
+        let mut t = tokens[VERIFY_TOK - 1];
+        for p in &mut prox {
+            let emb = a
+                .linha_embd(t)
+                .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
+            *p = b.propor_mtp(&emb, HIDDEN_CABECA)?;
+            t = *p;
+        }
+        b.usar_slot_p2p(0);
+        // Com P2P a entrada já está na VRAM: a gravação não precisa esperar a primeira GPU.
+        let direto = a.envia_por_p2p();
+        if direto {
+            b.gravar_verify(tokens, pos0, None)?;
+        }
+        let h = a.concluir_verify(pos0)?;
+        if !direto {
+            b.gravar_verify(tokens, pos0, Some(&h))?;
+        }
+        // A primeira submete antes da segunda, como em `prefill_blocos`.
+        a.usar_slot_p2p(1);
+        a.guardar_para_adiantar()?;
+        a.gravar_verify(&prox, pos0 + VERIFY_TOK, None)?;
+        a.submeter()?;
+        *self.adiantada.borrow_mut() = Some(Adiantada {
+            tokens: prox,
+            pos0: pos0 + VERIFY_TOK,
+        });
+        b.submeter()?;
+        b.concluir_verify(pos0)
+    }
+
     /// A saída do último shard são os logits; as dos demais, a stream para o seguinte.
     fn em_serie(
         &self,
         mut passo: impl FnMut(&ResidentForward<'_>, Option<&[f32]>) -> Result<Vec<f32>, MatmulError>,
     ) -> Result<Vec<f32>, llama_model::ModelError> {
+        self.descartar_adiantada()
+            .map_err(|e| llama_model::ModelError::Gpu(e.to_string()))?;
         let mut carry: Option<Vec<f32>> = None;
         for shard in &self.shards {
             shard.usar_slot_p2p(0);
@@ -315,6 +382,8 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
             }
             return Ok(logits);
         };
+        self.descartar_adiantada()
+            .map_err(|e| llama_model::ModelError::Gpu(e.to_string()))?;
         let pos: Vec<usize> = blocos
             .iter()
             .scan(pos0, |p, bl| {
@@ -378,6 +447,12 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
     }
 
     fn reset(&self) {
+        // O estado vai a zero de qualquer jeito: basta a GPU ter terminado.
+        if self.adiantada.take().is_some()
+            && let Some(a) = self.shards.first()
+        {
+            a.aguardar_pendente();
+        }
         for shard in &self.shards {
             shard.reset_len();
         }
@@ -387,14 +462,18 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
     /// vale se **todos** aceitarem — meia sequência recuada é pior que reprocessar. Daí o
     /// `&` no lugar de `&&`: todos os shards têm de ser visitados de qualquer jeito.
     fn marcar(&self) -> bool {
-        self.shards
-            .iter()
-            .fold(true, |ok, s| ok & s.marcar_snapshot())
+        self.descartar_adiantada().is_ok()
+            && self
+                .shards
+                .iter()
+                .fold(true, |ok, s| ok & s.marcar_snapshot())
     }
     fn restaurar(&self) -> bool {
-        self.shards
-            .iter()
-            .fold(true, |ok, s| ok & s.restaurar_snapshot())
+        self.descartar_adiantada().is_ok()
+            && self
+                .shards
+                .iter()
+                .fold(true, |ok, s| ok & s.restaurar_snapshot())
     }
 
     /// A cabeça mora no último shard — é dele o hidden que ela consome.
@@ -430,12 +509,49 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
         tokens: &[u32; llama_model::VERIFY_TOK],
         pos0: usize,
     ) -> Result<Vec<f32>, llama_model::ModelError> {
+        let erro = |e: MatmulError| {
+            for s in &self.shards {
+                s.aguardar_pendente();
+            }
+            llama_model::ModelError::Gpu(e.to_string())
+        };
+        if let [a, b] = self.shards.as_slice() {
+            let pronta = self
+                .adiantada
+                .borrow()
+                .as_ref()
+                .is_some_and(|ad| ad.tokens == *tokens && ad.pos0 == pos0);
+            if pronta {
+                self.adiantada.take();
+                let h = a.concluir_verify(pos0).map_err(erro)?;
+                b.usar_slot_p2p(1);
+                let h = Self::repassar(a, h);
+                return b.verify_shard(tokens, pos0, h.as_deref()).map_err(erro);
+            }
+            if a.pode_adiantar() && b.tem_mtp() && b.cabem(pos0 + 2 * VERIFY_TOK) {
+                self.descartar_adiantada().map_err(erro)?;
+                return self.verify_adiantando([a, b], tokens, pos0).map_err(erro);
+            }
+        }
         self.em_serie(|shard, x_in| shard.verify_shard(tokens, pos0, x_in))
+    }
+
+    fn adiantada(&self, token: u32, pos: usize) -> Option<[u32; VERIFY_TOK - 1]> {
+        let ad = self.adiantada.borrow();
+        let ad = ad.as_ref()?;
+        let [t, propostas @ ..] = ad.tokens;
+        (t == token && ad.pos0 == pos).then_some(propostas)
     }
 
     /// O estado recorrente está dividido entre os shards: todos desfazem os rejeitados.
     fn rollback_verify(&self, manter: usize) -> Result<(), llama_model::ModelError> {
-        for shard in &self.shards {
+        let mut resto = self.shards.as_slice();
+        if let (Some(ad), [a, demais @ ..]) = (self.adiantada.take(), resto) {
+            a.voltar_adiantada(manter, ad.pos0 - VERIFY_TOK)
+                .map_err(|e| llama_model::ModelError::Gpu(e.to_string()))?;
+            resto = demais;
+        }
+        for shard in resto {
             shard
                 .rollback_verify(manter)
                 .map_err(|e| llama_model::ModelError::Gpu(e.to_string()))?;
