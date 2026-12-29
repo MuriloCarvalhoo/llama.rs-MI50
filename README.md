@@ -73,6 +73,7 @@ contra a VRAM livre — ver `scripts/run.sh -h`.
 | Layer-split, 2 GPUs | ✅ |
 | Qwen2 / Qwen2.5 (denso) | ✅ |
 | Qwen3.5 / 3.8 (híbrido atenção + gated delta-net) | ✅ |
+| Qwen4-35B-A3B (MoE, atenção esparsa, contexto até 1M, MTP) | ✅ ver [`docs/qwen4.md`](docs/qwen4.md) |
 | Servidor HTTP (API OpenAI) com tools e reasoning | ✅ `llama-server` — ver [`docs/servidor-opencode.md`](docs/servidor-opencode.md) |
 | MTP / speculative decoding | ✅ `--mtp` no `llama-cli` e no `llama-server`, desligado por padrão: +31% de decode com 2k e +20% com 8k; acima de 12k tokens a especulação desliga (`LLAMA_RS_MTP_ATE`) — ver [`docs/benchmark-conversa-longa-2026-09-25.md`](docs/benchmark-conversa-longa-2026-09-25.md) e [`docs/mtp-implementacao.md`](docs/mtp-implementacao.md) |
 
