@@ -50,6 +50,10 @@ fn main() {
         ("hc_mix.comp", "HC_MIX_SPV"),
         ("ple_gate.comp", "PLE_GATE_SPV"),
         ("ple_conv.comp", "PLE_CONV_SPV"),
+        ("qsa_pool.comp", "QSA_POOL_SPV"),
+        ("qsa_score.comp", "QSA_SCORE_SPV"),
+        ("qsa_topk.comp", "QSA_TOPK_SPV"),
+        ("qsa_attn.comp", "QSA_ATTN_SPV"),
     ];
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());

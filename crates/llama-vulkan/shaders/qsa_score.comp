@@ -1,0 +1,59 @@
+#version 450
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : require
+
+// QSA: a nota de cada bloco do contexto para cada token do passo.
+//
+//   nota[t][b] = sum_h max(0, <q[t][h], chave[b]>) / sqrt(DIM)      (-1 = bloco ainda não visível)
+//
+// É a única parte da atenção que lê o contexto inteiro: 64 B por posição e camada. 8 lanes
+// por bloco, 16 dimensões cada, 8 blocos por wave; a chave lida serve a TOK_POR_WG tokens.
+// A nota sai em f16, dois blocos por `uint`.
+
+layout(local_size_x = 256) in;
+const uint DIM = 128u;
+const uint N_HEAD = 4u;
+const uint TOK_POR_WG = 8u;
+const uint BLOCOS_POR_WG = 32u;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { vec4 q[]; } qb;      // [n_tok][N_HEAD][DIM]
+layout(set = 0, binding = 1) readonly buffer CBuf { uvec4 c[]; } cb;     // f16: [blocos][DIM]
+layout(set = 0, binding = 2) writeonly buffer SBuf { uint s[]; } sb;     // [n_tok][passo]
+
+layout(push_constant) uniform PC {
+    uint total_len;
+    uint n_tok;
+} pc;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint li = lane & 7u;
+    uint b = gl_WorkGroupID.x * BLOCOS_POR_WG + gl_SubgroupID * 8u + (lane >> 3u);
+    uint n_blocos = pc.total_len / 4u;
+    uint passo = (n_blocos + 1u) / 2u;
+
+    vec4 k[4];
+    uvec4 c0 = b < n_blocos ? cb.c[b * 16u + li * 2u] : uvec4(0u);
+    uvec4 c1 = b < n_blocos ? cb.c[b * 16u + li * 2u + 1u] : uvec4(0u);
+    k[0] = vec4(unpackHalf2x16(c0.x), unpackHalf2x16(c0.y));
+    k[1] = vec4(unpackHalf2x16(c0.z), unpackHalf2x16(c0.w));
+    k[2] = vec4(unpackHalf2x16(c1.x), unpackHalf2x16(c1.y));
+    k[3] = vec4(unpackHalf2x16(c1.z), unpackHalf2x16(c1.w));
+
+    uint t0 = gl_WorkGroupID.y * TOK_POR_WG;
+    for (uint t = t0; t < min(t0 + TOK_POR_WG, pc.n_tok); t++) {
+        vec4 s = vec4(0.0);
+        [[unroll]] for (uint h = 0u; h < N_HEAD; h++) {
+            uint o = (t * N_HEAD + h) * (DIM / 4u) + li * 4u;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) { s[h] += dot(k[i], qb.q[o + i]); }
+        }
+        s = max(subgroupClusteredAdd(s, 8u), vec4(0.0));
+        uint visiveis = (pc.total_len - (pc.n_tok - 1u) + t) / 4u;
+        float nota = b < visiveis ? (s.x + s.y + s.z + s.w) * inversesqrt(float(DIM)) : -1.0;
+        float viz = subgroupShuffleXor(nota, 8u);
+        if (li == 0u && (b & 1u) == 0u && b < n_blocos) {
+            sb.s[t * passo + (b >> 1u)] = packHalf2x16(vec2(nota, viz));
+        }
+    }
+}

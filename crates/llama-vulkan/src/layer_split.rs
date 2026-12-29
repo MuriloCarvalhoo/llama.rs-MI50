@@ -354,7 +354,9 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
             .map_or_else(Vec::new, llama_model::GpuResidentDecode::tamanhos_resto)
     }
     fn lote_cabe(&self, pos0: usize, n_tok: usize) -> bool {
-        crate::resident_forward::bloco_cabe(pos0, n_tok)
+        self.shards
+            .first()
+            .is_none_or(|s| s.lote_cabe_em(pos0, n_tok))
     }
 
     fn reset(&self) {

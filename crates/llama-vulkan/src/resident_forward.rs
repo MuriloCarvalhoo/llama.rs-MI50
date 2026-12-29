@@ -428,6 +428,18 @@ impl Buf {
         )
     }
 
+    /// Buffer STORAGE na RAM, que os shaders acessam pelo PCIe — o KV que não cabe na VRAM.
+    fn storage_host(
+        ctx: &VulkanContext,
+        phys: &VulkanPhysicalDevice,
+        d: &crate::ffi::Device,
+        bytes: vk::DeviceSize,
+    ) -> Result<Self, MatmulError> {
+        use crate::tensor::{alloc_and_bind, create_buf};
+        let buffer = create_buf(d, bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        Self::montar(d, buffer, alloc_and_bind(ctx, phys, d, buffer, true), bytes)
+    }
+
     /// Junta um buffer recém-criado com a memória dele. Se a alocação falhou, o buffer é
     /// destruído aqui: ainda não existe o `Buf` cujo `destroy` o levaria, e numa carga que
     /// esbarra na VRAM ele sobrava até o fim do processo.
@@ -531,6 +543,46 @@ impl Cfg {
 pub(crate) struct HcQ {
     pub down: QWeight,
     pub up: QWeight,
+}
+
+/// Blocos que a atenção esparsa lê por token e posições por bloco: fixos nos `qsa_*.comp`.
+const QSA_BLOCOS: usize = 512;
+const QSA_POOL: usize = 4;
+/// Até aqui todo bloco visível entra na seleção, e a atenção densa dá o mesmo resultado.
+const QSA_ATE: u32 = (QSA_BLOCOS * QSA_POOL + QSA_POOL - 1) as u32;
+/// `LLAMA_RS_QSA=0` mantém a atenção densa em qualquer contexto — só para comparar.
+fn qsa_ligada() -> bool {
+    static LIGADA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LIGADA.get_or_init(|| std::env::var("LLAMA_RS_QSA").map_or(true, |v| v != "0"))
+}
+/// Blocos por workgroup do `qsa_score.comp`.
+const QSA_BLOCOS_POR_WG: u32 = 32;
+
+/// Indexer da atenção esparsa de uma camada.
+pub(crate) struct IndexerBufs {
+    pub q_proj: Buf,
+    pub k_proj: Buf,
+    pub q_norm: Buf,
+    pub k_norm: Buf,
+    /// Chaves cruas das 4 últimas posições (estado recorrente): [pool][dim].
+    pub anel: Buf,
+    /// Chave de cada bloco do contexto, em f16: [ctx / pool][dim].
+    pub chaves: Buf,
+}
+
+/// Ativações da atenção esparsa, comuns às camadas.
+pub(crate) struct QsaBufs {
+    pub q: Buf,
+    pub k: Buf,
+    pub nota: Buf,
+    pub sel: Buf,
+}
+
+/// Os três passos da atenção esparsa; a redução dos parciais é a da atenção densa.
+pub(crate) struct Qsa {
+    score: PlannedOp,
+    topk: PlannedOp,
+    attn: PlannedOp,
 }
 
 /// Ativações das hyper-connections.
@@ -655,6 +707,7 @@ pub(crate) struct LayerAux {
     pub delta: Option<DeltaBufs>,
     /// Roteador do MoE em f32, com o gate do compartilhado como última linha.
     pub roteador: Option<Buf>,
+    pub indexer: Option<IndexerBufs>,
 }
 
 /// Ativações intermediárias do caminho de atenção linear, compartilhadas por todas as
@@ -788,6 +841,11 @@ pub(crate) enum PipeId {
     /// Camada de n-gramas do Qwen4 — ver `plano_ple`.
     PleGate,
     PleConv,
+    /// Atenção esparsa do Qwen4 — ver `Qsa`.
+    QsaPool,
+    QsaScore,
+    QsaTopk,
+    QsaAttn,
 }
 
 impl PipeId {
@@ -852,6 +910,10 @@ impl PipeId {
             PipeId::HcMix => "hc_mix",
             PipeId::PleGate => "ple_gate",
             PipeId::PleConv => "ple_conv",
+            PipeId::QsaPool => "qsa_pool",
+            PipeId::QsaScore => "qsa_score",
+            PipeId::QsaTopk => "qsa_topk",
+            PipeId::QsaAttn => "qsa_attn",
         }
     }
 
@@ -909,6 +971,11 @@ impl PipeId {
             PipeId::PleGate => (&[0, 1, 2, 3, 4], &[5]),
             // histórico e stream são inout.
             PipeId::PleConv => (&[0, 1, 2, 3, 4, 5], &[0, 5]),
+            // chaves cruas, anel → chaves dos blocos (modo 0) ou anel (modo 1).
+            PipeId::QsaPool => (&[0, 1, 2, 3], &[1, 4]),
+            PipeId::QsaScore => (&[0, 1], &[2]),
+            PipeId::QsaTopk => (&[0], &[1]),
+            PipeId::QsaAttn => (&[0, 1, 2, 4], &[3]),
             PipeId::MoeContar => (&[0], &[1]),
             PipeId::MoeRouter => (&[0, 1], &[2]),
             PipeId::MoeTopk => (&[0], &[1, 2]),
@@ -964,6 +1031,10 @@ pub(crate) enum PushSpec {
     /// Redução dos parciais do split: precisa do número de fatias, escolhido na gravação
     /// a partir de `total_len`.
     AttnReduce,
+    /// Nota e seleção dos blocos da atenção esparsa: precisam de `total_len`.
+    Qsa { n_tok: u32 },
+    /// Chaves dos blocos: idem, e o modo (chaves ou anel).
+    QsaPool { n_tok: u32, modo: u32 },
 }
 
 /// Push constants só de inteiros, conhecidos na construção do plano.
@@ -974,6 +1045,9 @@ fn push_u32(v: &[usize]) -> PushSpec {
             .collect(),
     )
 }
+
+/// VRAM que as ativações alocadas depois do KV-cache ainda vão ocupar.
+const RESERVA_ATIVACOES: u64 = 600 << 20;
 
 /// Fecha um dispatch genérico do plano: pipeline, bindings, grupos e push constants.
 type MkDispatch<'a> = dyn Fn(
@@ -1035,6 +1109,8 @@ pub(crate) enum PlannedOp {
         /// (`atencao_bloco.comp`), no lugar do `split`. `None` no decode e quando a
         /// geometria não serve (ver [`atencao_bloco_serve`]).
         bloco: Option<Box<PlannedOp>>,
+        /// `Some` no Qwen4: a atenção esparsa, usada acima de [`QSA_ATE`] posições.
+        qsa: Option<Box<Qsa>>,
     },
 }
 
@@ -1184,8 +1260,11 @@ pub(crate) struct ResidentState<'w> {
     /// sobe por `embd_stage`, ao custo de poucos µs. `None` fora do primeiro shard.
     pub token_embd: Option<llama_model::TokenEmbd<'w>>,
     pub embd_stage: Buf,
-    pub kcache: Buf,
-    pub vcache: Buf,
+    /// KV-cache em f16, um buffer por camada de atenção (`slots_kv`): um só passaria dos 4 GiB
+    /// que o driver aceita, e assim cada camada pode ficar na VRAM ou na RAM.
+    pub kcache: Vec<Buf>,
+    pub vcache: Vec<Buf>,
+    pub qsa: Option<QsaBufs>,
     pub b_x: Buf,
     pub b_normed: Buf,
     /// Somas parciais dos quadrados, uma por workgroup do `NormFused` (ver `norm_fused.comp`).
@@ -1398,6 +1477,10 @@ pub struct ResidentForward<'ctx> {
     pub(crate) hc_mix: ComputePipeline,
     pub(crate) ple_gate: ComputePipeline,
     pub(crate) ple_conv: ComputePipeline,
+    pub(crate) qsa_pool: ComputePipeline,
+    pub(crate) qsa_score: ComputePipeline,
+    pub(crate) qsa_topk: ComputePipeline,
+    pub(crate) qsa_attn: ComputePipeline,
     pub(crate) desc_pool: vk::DescriptorPool,
     pub(crate) state: Option<ResidentState<'ctx>>,
     /// Clock fixo enquanto houver geração (ver `pstate.rs`). Só no backend carregado.
@@ -1774,6 +1857,10 @@ impl<'ctx> ResidentForward<'ctx> {
         let hc_mix = ComputePipeline::with(d, crate::HC_MIX_SPV, 7, 16, &[])?;
         let ple_gate = ComputePipeline::with(d, crate::PLE_GATE_SPV, 6, 12, &[])?;
         let ple_conv = ComputePipeline::with(d, crate::PLE_CONV_SPV, 6, 12, &[])?;
+        let qsa_pool = ComputePipeline::with(d, crate::QSA_POOL_SPV, 5, 16, &[])?;
+        let qsa_score = ComputePipeline::with(d, crate::QSA_SCORE_SPV, 3, 8, &[])?;
+        let qsa_topk = ComputePipeline::with(d, crate::QSA_TOPK_SPV, 2, 8, &[])?;
+        let qsa_attn = ComputePipeline::with(d, crate::QSA_ATTN_SPV, 5, 28, &[])?;
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -1856,6 +1943,10 @@ impl<'ctx> ResidentForward<'ctx> {
             hc_mix,
             ple_gate,
             ple_conv,
+            qsa_pool,
+            qsa_score,
+            qsa_topk,
+            qsa_attn,
             desc_pool,
             state: None,
             pstate: None,
@@ -2156,6 +2247,30 @@ impl<'ctx> ResidentForward<'ctx> {
                         _ => None,
                     },
                     roteador: mk_opt(&mut upl, &al.roteador)?,
+                    indexer: match (&al.indexer, &config.qwen4) {
+                        (Some(i), Some(q)) => {
+                            if (q.indexer.pool, q.indexer.dim, q.indexer.n_head)
+                                != (QSA_POOL, 128, 4)
+                                || q.indexer.top_k != QSA_BLOCOS * QSA_POOL
+                                || config.rope_dim != 64
+                            {
+                                // Fixos nos `qsa_*.comp`.
+                                return Err(MatmulError::Vulkan(
+                                    vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                                ));
+                            }
+                            let blocos = config.ctx.div_ceil(QSA_POOL);
+                            Some(IndexerBufs {
+                                q_proj: mk(&mut upl, &i.q_proj)?,
+                                k_proj: mk(&mut upl, &i.k_proj)?,
+                                q_norm: mk(&mut upl, &i.q_norm)?,
+                                k_norm: mk(&mut upl, &i.k_norm)?,
+                                anel: Buf::device(ctx, phys, d, (QSA_POOL * 128 * 4) as u64)?,
+                                chaves: Buf::device(ctx, phys, d, (blocos * 128 * 2) as u64)?,
+                            })
+                        }
+                        _ => None,
+                    },
                 });
             }
             let output_norm_buf = mk(&mut upl, &aux.output_norm)?;
@@ -2173,9 +2288,37 @@ impl<'ctx> ResidentForward<'ctx> {
             let (_, n_slots_kv) =
                 slots_kv(qw.iter().map(|l| !matches!(l.mixer, MixerQ::Delta { .. })));
             // f16 empacotado (2 B por elemento) — ver `kv_pack.comp`.
-            let kv_elems = (n_slots_kv * cfg.ctx * kv_dim) as vk::DeviceSize;
-            let kcache = Buf::device(ctx, phys, d, kv_elems * 2)?;
-            let vcache = Buf::device(ctx, phys, d, kv_elems * 2)?;
+            let kv_bytes = (cfg.ctx * kv_dim * 2) as vk::DeviceSize;
+            let mut kcache = Vec::with_capacity(n_slots_kv);
+            let mut vcache = Vec::with_capacity(n_slots_kv);
+            let mut na_ram = 0;
+            for _ in 0..n_slots_kv {
+                // A atenção esparsa lê ~2 mil posições por token, qualquer que seja o contexto:
+                // o KV das camadas que não couberem na VRAM pode ficar na RAM. Na atenção densa
+                // isso custaria o cache inteiro pelo PCIe a cada token, e a carga falha.
+                let cabe = cfg.qwen4.is_none()
+                    || phys.free_device_memory(ctx).is_none_or(|livre| {
+                        livre > phys.margem_vram() + RESERVA_ATIVACOES + 2 * kv_bytes
+                    });
+                let novo = || {
+                    if cabe {
+                        Buf::device(ctx, phys, d, kv_bytes)
+                    } else {
+                        Buf::storage_host(ctx, phys, d, kv_bytes)
+                    }
+                };
+                na_ram += usize::from(!cabe);
+                kcache.push(novo()?);
+                vcache.push(novo()?);
+            }
+            if na_ram > 0 {
+                eprintln!(
+                    "[gpu] GPU{}: KV de {na_ram} das {n_slots_kv} camadas de atenção na RAM \
+                     ({} MiB)",
+                    shard.device,
+                    (na_ram as u64 * 2 * kv_bytes) >> 20
+                );
+            }
 
             let attn_dim = if config.delta_net.is_some() {
                 config.head_dim * config.n_head
@@ -2323,6 +2466,16 @@ impl<'ctx> ResidentForward<'ctx> {
                 embd_stage,
                 kcache,
                 vcache,
+                qsa: match &config.qwen4 {
+                    Some(q) => Some(QsaBufs {
+                        q: nf(q.indexer.n_head * q.indexer.dim)?,
+                        k: nf(q.indexer.dim)?,
+                        // f16, dois blocos por palavra.
+                        nota: nf(config.ctx.div_ceil(QSA_POOL * 2) + 1)?,
+                        sel: nf(QSA_BLOCOS + 1)?,
+                    }),
+                    None => None,
+                },
                 b_x: nf(largo)?,
                 b_normed: nf(config.n_embd)?,
                 // NORM_P1_WG é o teto de workgroups do passo 1, então basta esse tanto de floats.
@@ -3745,12 +3898,14 @@ impl<'ctx> ResidentForward<'ctx> {
                     split,
                     reduce,
                     bloco,
+                    qsa,
                 } => {
                     let mut le = Vec::new();
                     let mut esc = Vec::new();
                     for parte in [curto.as_ref(), split.as_ref(), reduce.as_ref()]
                         .into_iter()
                         .chain(bloco.as_deref())
+                        .chain(qsa.iter().flat_map(|q| [&q.score, &q.topk, &q.attn]))
                     {
                         if let PlannedOp::Dispatch { le: l, esc: e, .. } = parte {
                             le.extend(l.iter().copied());
@@ -3887,6 +4042,10 @@ impl<'ctx> ResidentForward<'ctx> {
                 };
                 bytemuck::bytes_of(&rr)[..12].to_vec()
             }
+            PushSpec::Qsa { n_tok } => bytemuck::bytes_of(&[total_len, *n_tok]).to_vec(),
+            PushSpec::QsaPool { n_tok, modo } => {
+                bytemuck::bytes_of(&[total_len, *n_tok, *modo, c.rms_eps.to_bits()]).to_vec()
+            }
         };
         // cmd em gravação; pipeline/set válidos; bytes do tamanho do range.
         d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p.pipeline);
@@ -3899,7 +4058,12 @@ impl<'ctx> ResidentForward<'ctx> {
             &[],
         );
         d.cmd_push_constants(cmd, p.layout, vk::ShaderStageFlags::COMPUTE, 0, &bytes);
-        d.cmd_dispatch(cmd, *groups, *groups_y, groups_z);
+        let groups = match pipe {
+            // Só os blocos que o contexto já tem.
+            PipeId::QsaScore => (total_len / QSA_POOL as u32).div_ceil(QSA_BLOCOS_POR_WG),
+            _ => *groups,
+        };
+        d.cmd_dispatch(cmd, groups, *groups_y, groups_z);
     }
 
     /// Barreira de memória global entre dispatches/cópias do mesmo command buffer.
@@ -4091,10 +4255,27 @@ impl<'ctx> ResidentForward<'ctx> {
                     self.gravar_dispatch(cmd, op, c, pos, total_len, 1, 1);
                 }
                 PlannedOp::Atencao {
+                    reduce,
+                    qsa: Some(qsa),
+                    ..
+                } if total_len > QSA_ATE && qsa_ligada() => {
+                    self.gravar_dispatch(cmd, &qsa.score, c, pos, total_len, 1, 1);
+                    self.full_barrier(cmd);
+                    self.gravar_dispatch(cmd, &qsa.topk, c, pos, total_len, 1, 1);
+                    self.full_barrier(cmd);
+                    // A lista tem tamanho fixo: no decode, 4 fatias espalham as 16 cabeças
+                    // pelos 60 CUs; no bloco os tokens já bastam.
+                    let n_split = if n_tok == 1 { 4 } else { 1 };
+                    self.gravar_dispatch(cmd, &qsa.attn, c, pos, total_len, n_split, n_split);
+                    self.full_barrier(cmd);
+                    self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
+                }
+                PlannedOp::Atencao {
                     curto,
                     split,
                     reduce,
                     bloco: Some(bloco),
+                    ..
                 } => {
                     // Bloco de prefill: o tile de Q divide o KV; sempre pela redução.
                     let wgs = match bloco.as_ref() {
@@ -4114,6 +4295,7 @@ impl<'ctx> ResidentForward<'ctx> {
                     split,
                     reduce,
                     bloco: None,
+                    ..
                 } => {
                     // Contexto curto: um workgroup por cabeça, como sempre foi. Longo: o
                     // KV fatiado entre `n_split` workgroups e a redução dos parciais.
@@ -4436,6 +4618,10 @@ impl<'ctx> ResidentForward<'ctx> {
             PipeId::HcMix => &self.hc_mix,
             PipeId::PleGate => &self.ple_gate,
             PipeId::PleConv => &self.ple_conv,
+            PipeId::QsaPool => &self.qsa_pool,
+            PipeId::QsaScore => &self.qsa_score,
+            PipeId::QsaTopk => &self.qsa_topk,
+            PipeId::QsaAttn => &self.qsa_attn,
         }
     }
 
@@ -4896,6 +5082,9 @@ impl<'ctx> ResidentForward<'ctx> {
                 let hib = c.delta_net.is_some();
                 let attn_dim = if hib { c.head_dim * c.n_head } else { c.n_embd };
                 let q_out = if hib { attn_dim * 2 } else { c.n_embd };
+                if let Some(i) = &la.indexer {
+                    plan.extend(self.plano_indexer(st, i, n_tok)?);
+                }
                 plan.push(mv(w_q, &st.b_q, c.n_embd, q_out)?);
                 plan.push(mv(w_k, &st.b_k, c.n_embd, c.kv_dim)?);
                 plan.push(mv(w_v, &st.b_v, c.n_embd, c.kv_dim)?);
@@ -4984,7 +5173,7 @@ impl<'ctx> ResidentForward<'ctx> {
                     nt,
                 ));
                 let slot = slot_kv.get(l).copied().flatten().unwrap_or(0);
-                let layer_off = (slot * c.ctx * c.kv_dim) as u32;
+                let (kc, vc) = (&st.kcache[slot], &st.vcache[slot]);
                 plan.push(Self::com_y(
                     mk(
                         PipeId::Rope,
@@ -5007,21 +5196,18 @@ impl<'ctx> ResidentForward<'ctx> {
                     &[
                         (st.b_k.buffer, 0, nbt(c.kv_dim)),
                         (st.b_v.buffer, 0, nbt(c.kv_dim)),
-                        (st.kcache.buffer, 0, st.kcache.size),
-                        (st.vcache.buffer, 0, st.vcache.size),
+                        (kc.buffer, 0, kc.size),
+                        (vc.buffer, 0, vc.size),
                     ],
                     Self::groups_for(c.kv_dim * n_tok / 2),
-                    PushSpec::KvPack {
-                        slot: slot as u32,
-                        n_tok: nt,
-                    },
+                    PushSpec::KvPack { slot: 0, n_tok: nt },
                 )?);
                 // Os dois caminhos da atenção ficam prontos; a gravação escolhe pelo
                 // comprimento do KV (ver `splits_do_kv`).
                 let attn_bind = [
                     (st.b_q.buffer, 0, nbt(q_out)),
-                    (st.kcache.buffer, 0, st.kcache.size),
-                    (st.vcache.buffer, 0, st.vcache.size),
+                    (kc.buffer, 0, kc.size),
+                    (vc.buffer, 0, vc.size),
                     (st.b_attn.buffer, 0, nbt(attn_dim)),
                 ];
                 let curto = Self::com_y(
@@ -5029,9 +5215,7 @@ impl<'ctx> ResidentForward<'ctx> {
                         PipeId::Attention,
                         &attn_bind,
                         c.n_head as u32,
-                        PushSpec::Attention {
-                            kv_layer_off: layer_off,
-                        },
+                        PushSpec::Attention { kv_layer_off: 0 },
                     )?,
                     nt,
                 );
@@ -5040,14 +5224,12 @@ impl<'ctx> ResidentForward<'ctx> {
                         PipeId::AttentionSplit,
                         &[
                             (st.b_q.buffer, 0, nbt(q_out)),
-                            (st.kcache.buffer, 0, st.kcache.size),
-                            (st.vcache.buffer, 0, st.vcache.size),
+                            (kc.buffer, 0, kc.size),
+                            (vc.buffer, 0, vc.size),
                             (st.b_attn_split.buffer, 0, st.b_attn_split.size),
                         ],
                         c.n_head as u32,
-                        PushSpec::Attention {
-                            kv_layer_off: layer_off,
-                        },
+                        PushSpec::Attention { kv_layer_off: 0 },
                     )?,
                     nt,
                 );
@@ -5069,14 +5251,12 @@ impl<'ctx> ResidentForward<'ctx> {
                             PipeId::AtencaoBloco,
                             &[
                                 (st.b_q.buffer, 0, nbt(q_out)),
-                                (st.kcache.buffer, 0, st.kcache.size),
-                                (st.vcache.buffer, 0, st.vcache.size),
+                                (kc.buffer, 0, kc.size),
+                                (vc.buffer, 0, vc.size),
                                 (st.b_attn_split.buffer, 0, st.b_attn_split.size),
                             ],
                             c.n_head_kv as u32,
-                            PushSpec::Attention {
-                                kv_layer_off: layer_off,
-                            },
+                            PushSpec::Attention { kv_layer_off: 0 },
                         )?;
                         if let PlannedOp::Dispatch { groups_y, .. } = &mut op {
                             *groups_y = u32::try_from(n_tok / tt).unwrap_or(1);
@@ -5085,11 +5265,54 @@ impl<'ctx> ResidentForward<'ctx> {
                     }
                     _ => None,
                 };
+                let qsa = match (&la.indexer, &st.qsa) {
+                    (Some(i), Some(b)) => Some(Box::new(Qsa {
+                        score: Self::com_y(
+                            mk(
+                                PipeId::QsaScore,
+                                &[
+                                    (b.q.buffer, 0, b.q.size),
+                                    (i.chaves.buffer, 0, i.chaves.size),
+                                    (b.nota.buffer, 0, b.nota.size),
+                                ],
+                                1, // sai de `total_len`, na gravação
+                                PushSpec::Qsa { n_tok: nt },
+                            )?,
+                            nt.div_ceil(8),
+                        ),
+                        topk: mk(
+                            PipeId::QsaTopk,
+                            &[
+                                (b.nota.buffer, 0, b.nota.size),
+                                (b.sel.buffer, 0, b.sel.size),
+                            ],
+                            nt,
+                            PushSpec::Qsa { n_tok: nt },
+                        )?,
+                        attn: Self::com_y(
+                            mk(
+                                PipeId::QsaAttn,
+                                &[
+                                    (st.b_q.buffer, 0, nbt(q_out)),
+                                    (kc.buffer, 0, kc.size),
+                                    (vc.buffer, 0, vc.size),
+                                    (st.b_attn_split.buffer, 0, st.b_attn_split.size),
+                                    (b.sel.buffer, 0, b.sel.size),
+                                ],
+                                c.n_head as u32,
+                                PushSpec::Attention { kv_layer_off: 0 },
+                            )?,
+                            nt,
+                        ),
+                    })),
+                    _ => None,
+                };
                 plan.push(PlannedOp::Atencao {
                     curto: Box::new(curto),
                     split: Box::new(split),
                     reduce: Box::new(reduce),
                     bloco,
+                    qsa,
                 });
                 if !hib {
                     plan.push(mk(
@@ -5252,6 +5475,92 @@ impl<'ctx> ResidentForward<'ctx> {
         }
 
         Ok(plan)
+    }
+
+    /// Indexer da atenção esparsa: a query do passo e as chaves dos blocos que ele completa.
+    /// Roda também enquanto a atenção é densa — as chaves têm de existir quando ela trocar.
+    fn plano_indexer(
+        &self,
+        st: &ResidentState<'_>,
+        i: &IndexerBufs,
+        n_tok: usize,
+    ) -> Result<Vec<PlannedOp>, MatmulError> {
+        let c = &st.cfg;
+        let (q, b) = c
+            .qwen4
+            .as_ref()
+            .map(|q| &q.indexer)
+            .zip(st.qsa.as_ref())
+            .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
+        let nt = u32::try_from(n_tok).unwrap_or(1);
+        let nbt = |n: usize| (n * n_tok * 4) as vk::DeviceSize;
+        let proj = |peso: &Buf, dst: &Buf, n_out: usize| -> Result<PlannedOp, MatmulError> {
+            let op = self.mk_op(
+                PipeId::MoeRouter,
+                &[
+                    (peso.buffer, 0, peso.size),
+                    (st.b_normed.buffer, 0, nbt(c.n_embd)),
+                    (dst.buffer, 0, nbt(n_out)),
+                ],
+                u32::try_from(n_out.div_ceil(4)).unwrap_or(u32::MAX),
+                push_u32(&[c.n_embd, n_out, n_tok]),
+            )?;
+            Ok(Self::com_y(op, nt.div_ceil(8)))
+        };
+        let pool = |modo: u32, grupos: usize| {
+            self.mk_op(
+                PipeId::QsaPool,
+                &[
+                    (b.k.buffer, 0, nbt(q.dim)),
+                    (i.anel.buffer, 0, i.anel.size),
+                    (i.k_norm.buffer, 0, i.k_norm.size),
+                    (st.freq_buf.buffer, 0, st.freq_buf.size),
+                    (i.chaves.buffer, 0, i.chaves.size),
+                ],
+                u32::try_from(grupos).unwrap_or(1),
+                PushSpec::QsaPool { n_tok: nt, modo },
+            )
+        };
+        let q_dim = q.n_head * q.dim;
+        let mut push_norma = Vec::with_capacity(20);
+        for v in [q.dim, q.n_head * n_tok, 2] {
+            push_norma.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+        }
+        push_norma.extend_from_slice(&c.rms_eps.to_le_bytes());
+        push_norma.extend_from_slice(&u32::try_from(q.dim).unwrap_or(0).to_le_bytes());
+        Ok(vec![
+            proj(&i.k_proj, &b.k, q.dim)?,
+            proj(&i.q_proj, &b.q, q_dim)?,
+            self.mk_op(
+                PipeId::DnNorm,
+                &[
+                    (b.q.buffer, 0, nbt(q_dim)),
+                    (i.q_norm.buffer, 0, i.q_norm.size),
+                    (b.q.buffer, 0, nbt(q_dim)),
+                    (b.q.buffer, 0, nbt(q_dim)),
+                ],
+                u32::try_from(q.n_head * n_tok).unwrap_or(u32::MAX),
+                PushSpec::Static(push_norma),
+            )?,
+            Self::com_y(
+                self.mk_op(
+                    PipeId::Rope,
+                    &[
+                        (b.q.buffer, 0, nbt(q_dim)),
+                        (st.freq_buf.buffer, 0, st.freq_buf.size),
+                    ],
+                    Self::groups_for(q.n_head * (c.rope_dim / 2)),
+                    PushSpec::Rope {
+                        n_head: q.n_head as u32,
+                        stride: q.dim as u32,
+                    },
+                )?,
+                nt,
+            ),
+            // Um bloco a mais que `n_tok / 4`: o passo pode começar no meio de um.
+            pool(0, n_tok / QSA_POOL + 1)?,
+            pool(1, QSA_POOL)?,
+        ])
     }
 
     /// Soma do residual nos streams e somas parciais dos quadrados — ver `hc_norm.comp`.
@@ -5917,6 +6226,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 PushSpec::AttnReduce,
             )?),
             bloco: None,
+            qsa: None,
         });
         if hib {
             let mut pg = Vec::with_capacity(8);
@@ -6471,6 +6781,12 @@ impl<'ctx> ResidentForward<'ctx> {
             .iter()
             .filter_map(|la| la.delta.as_ref())
             .flat_map(|dn| [&dn.estado, &dn.janela])
+            .chain(
+                st.aux
+                    .iter()
+                    .filter_map(|la| la.indexer.as_ref())
+                    .map(|i| &i.anel),
+            )
             .chain(st.ple.iter().map(|p| &p.hist))
             .collect()
     }
@@ -6634,6 +6950,12 @@ impl<'ctx> ResidentForward<'ctx> {
                 Err(e.into())
             }
         }
+    }
+
+    /// Com atenção esparsa o custo do bloco não cresce com o contexto, e o orçamento de
+    /// `bloco_cabe` não se aplica.
+    pub(crate) fn lote_cabe_em(&self, pos0: usize, n_tok: usize) -> bool {
+        self.state.as_ref().is_some_and(|st| st.qsa.is_some()) || bloco_cabe(pos0, n_tok)
     }
 
     /// A saída deste shard vai direto para a VRAM da próxima GPU?
@@ -6814,7 +7136,7 @@ impl llama_model::GpuResidentDecode for ResidentForward<'_> {
         })
     }
     fn lote_cabe(&self, pos0: usize, n_tok: usize) -> bool {
-        bloco_cabe(pos0, n_tok)
+        self.lote_cabe_em(pos0, n_tok)
     }
     fn decode_batch(
         &self,
@@ -6933,6 +7255,12 @@ impl Drop for ResidentForward<'_> {
             for b in st.ple.iter().flat_map(PleBufs::bufs) {
                 b.destroy(d);
             }
+            for b in st.kcache.iter().chain(&st.vcache) {
+                b.destroy(d);
+            }
+            for b in st.qsa.iter().flat_map(|q| [&q.q, &q.k, &q.nota, &q.sel]) {
+                b.destroy(d);
+            }
             if let Some(h) = st.hc_final {
                 h.down.gpu.destroy(d);
                 h.up.gpu.destroy(d);
@@ -6965,13 +7293,18 @@ impl Drop for ResidentForward<'_> {
                 if let Some(b) = la.roteador {
                     b.destroy(d);
                 }
+                if let Some(i) = la.indexer {
+                    for b in [
+                        &i.q_proj, &i.k_proj, &i.q_norm, &i.k_norm, &i.anel, &i.chaves,
+                    ] {
+                        b.destroy(d);
+                    }
+                }
             }
             for b in [
                 &st.output_norm_buf,
                 &st.freq_buf,
                 &st.embd_stage,
-                &st.kcache,
-                &st.vcache,
                 &st.b_x,
                 &st.b_q,
                 &st.b_k,

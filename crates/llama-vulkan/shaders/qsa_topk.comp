@@ -1,0 +1,149 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+
+// QSA: os TOP blocos de maior nota de cada token — um workgroup por token.
+//
+//   sel[t] = [n, id_0, ..., id_{n-1}]
+//
+// Histograma na LDS sobre os bits do f16 (ordem de um positivo = ordem dos bits), contado do
+// maior para baixo: 8192 faixas cobrem 8 oitavas abaixo do máximo com a precisão exata do f16.
+// Cada wave varre sempre o mesmo pedaço e a posição de saída vem de somas de prefixo, então a
+// lista (e com ela a saída do modelo) é a mesma em toda execução.
+
+layout(local_size_x = 512) in;
+const uint NW = 8u;
+const uint TOP = 512u;
+const uint FAIXAS = 8192u;
+
+layout(set = 0, binding = 0) readonly buffer SBuf { uint s[]; } sb;
+layout(set = 0, binding = 1) writeonly buffer LBuf { uint l[]; } lb;   // [n_tok][TOP + 1]
+
+layout(push_constant) uniform PC {
+    uint total_len;
+    uint n_tok;
+} pc;
+
+shared uint hist[FAIXAS];
+shared uint maximo[NW];
+shared uint acima[NW];
+shared uint iguais[NW];
+shared uint corte;
+shared uint n_acima;
+
+// Faixa da nota de bits `h`, relativa ao máximo `m`; 0xFFFFFFFF = bloco não visível.
+uint faixa(uint h, uint m) {
+    if (h > 0x8000u) { return 0xFFFFFFFFu; }
+    h &= 0x7FFFu;   // -0.0
+    return h + FAIXAS - 1u > m ? h + FAIXAS - 1u - m : 0u;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint w = gl_SubgroupID;
+    uint visiveis = (pc.total_len - (pc.n_tok - 1u) + t) / 4u;
+    uint saida = t * (TOP + 1u);
+    if (visiveis <= TOP) {
+        if (tid < visiveis) { lb.l[saida + 1u + tid] = tid; }
+        if (tid == 0u) { lb.l[saida] = visiveis; }
+        return;
+    }
+
+    uint base = t * ((pc.total_len / 4u + 1u) / 2u);
+    uint n = (visiveis + 1u) / 2u;
+    uint por_wave = (n + 64u * NW - 1u) / (64u * NW) * 64u;
+    uint ini = w * por_wave;
+    uint fim = min(ini + por_wave, n);
+
+    for (uint i = tid; i < FAIXAS; i += 512u) { hist[i] = 0u; }
+    uint m = 0u;
+    for (uint i = ini + lane; i < fim; i += 64u) {
+        uint v = sb.s[base + i];
+        uint a = v & 0xFFFFu;
+        uint b = v >> 16u;
+        m = max(m, max(a < 0x8000u ? a : 0u, b < 0x8000u ? b : 0u));
+    }
+    m = subgroupMax(m);
+    if (lane == 0u) { maximo[w] = m; }
+    barrier();
+    m = 0u;
+    for (uint k = 0u; k < NW; k++) { m = max(m, maximo[k]); }
+
+    for (uint i = ini + lane; i < fim; i += 64u) {
+        uint v = sb.s[base + i];
+        uint a = faixa(v & 0xFFFFu, m);
+        uint b = faixa(v >> 16u, m);
+        if (a < FAIXAS) { atomicAdd(hist[a], 1u); }
+        if (b < FAIXAS) { atomicAdd(hist[b], 1u); }
+    }
+    barrier();
+
+    // A faixa em que a contagem de cima para baixo alcança TOP: a wave 0 soma pedaços de 128
+    // faixas, e a lane cujo pedaço cruza TOP o percorre. A lane 0 tem as faixas mais altas.
+    if (w == 0u) {
+        const uint PED = FAIXAS / 64u;
+        uint topo = FAIXAS - lane * PED;
+        uint soma = 0u;
+        for (uint i = 1u; i <= PED; i++) { soma += hist[topo - i]; }
+        uint antes = subgroupExclusiveAdd(soma);
+        if (antes < TOP && antes + soma >= TOP) {
+            uint c = antes;
+            for (uint i = 1u; i <= PED; i++) {
+                uint h = hist[topo - i];
+                if (c + h >= TOP) {
+                    corte = topo - i;
+                    n_acima = c;
+                    break;
+                }
+                c += h;
+            }
+        }
+    }
+    barrier();
+
+    uint n_ac = 0u;
+    uint n_ig = 0u;
+    for (uint i = ini + lane; i < fim; i += 64u) {
+        uint v = sb.s[base + i];
+        uint a = faixa(v & 0xFFFFu, m);
+        uint b = faixa(v >> 16u, m);
+        n_ac += uint(a < FAIXAS && a > corte) + uint(b < FAIXAS && b > corte);
+        n_ig += uint(a == corte) + uint(b == corte);
+    }
+    n_ac = subgroupAdd(n_ac);
+    n_ig = subgroupAdd(n_ig);
+    if (lane == 0u) {
+        acima[w] = n_ac;
+        iguais[w] = n_ig;
+    }
+    barrier();
+    uint p_ac = 0u;
+    uint p_ig = n_acima;
+    for (uint k = 0u; k < w; k++) {
+        p_ac += acima[k];
+        p_ig += iguais[k];
+    }
+
+    // Laço uniforme na wave (as somas de prefixo precisam das 64 lanes).
+    for (uint i0 = ini; i0 < fim; i0 += 64u) {
+        uint i = i0 + lane;
+        uint v = i < fim ? sb.s[base + i] : 0x80008000u;
+        uint a = faixa(v & 0xFFFFu, m);
+        uint b = faixa(v >> 16u, m);
+        uint a_ac = uint(a < FAIXAS && a > corte);
+        uint b_ac = uint(b < FAIXAS && b > corte);
+        uint a_ig = uint(a == corte);
+        uint b_ig = uint(b == corte);
+        uint o_ac = p_ac + subgroupExclusiveAdd(a_ac + b_ac);
+        uint o_ig = p_ig + subgroupExclusiveAdd(a_ig + b_ig);
+        if (a_ac != 0u) { lb.l[saida + 1u + o_ac] = 2u * i; }
+        if (b_ac != 0u) { lb.l[saida + 1u + o_ac + a_ac] = 2u * i + 1u; }
+        if (a_ig != 0u && o_ig < TOP) { lb.l[saida + 1u + o_ig] = 2u * i; }
+        if (b_ig != 0u && o_ig + a_ig < TOP) { lb.l[saida + 1u + o_ig + a_ig] = 2u * i + 1u; }
+        p_ac += subgroupAdd(a_ac + b_ac);
+        p_ig += subgroupAdd(a_ig + b_ig);
+    }
+    if (tid == 0u) { lb.l[saida] = TOP; }
+}

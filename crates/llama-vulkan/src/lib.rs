@@ -76,3 +76,7 @@ pub(crate) const HC_LO_SPV: &[u8] = include_bytes!(concat!(env!("HC_LO_SPV")));
 pub(crate) const HC_MIX_SPV: &[u8] = include_bytes!(concat!(env!("HC_MIX_SPV")));
 pub(crate) const PLE_GATE_SPV: &[u8] = include_bytes!(concat!(env!("PLE_GATE_SPV")));
 pub(crate) const PLE_CONV_SPV: &[u8] = include_bytes!(concat!(env!("PLE_CONV_SPV")));
+pub(crate) const QSA_POOL_SPV: &[u8] = include_bytes!(concat!(env!("QSA_POOL_SPV")));
+pub(crate) const QSA_SCORE_SPV: &[u8] = include_bytes!(concat!(env!("QSA_SCORE_SPV")));
+pub(crate) const QSA_TOPK_SPV: &[u8] = include_bytes!(concat!(env!("QSA_TOPK_SPV")));
+pub(crate) const QSA_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("QSA_ATTN_SPV")));

@@ -1,0 +1,68 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Indexer da atenção esparsa do Qwen4 (QSA): a chave de cada bloco de 4 posições que o passo
+// completa.
+//
+//   modo 0: chave[b] = rope(rmsnorm(média das 4 chaves cruas) * w, posição da primeira)
+//   modo 1: guarda em `anel[p % 4]` as chaves cruas das últimas posições do passo
+//
+// Os membros de um bloco podem vir de passos anteriores: o anel tem as 4 últimas posições. Os
+// dois modos são dispatches separados porque o primeiro lê o anel que o segundo reescreve.
+
+layout(local_size_x = 64) in;
+const uint POOL = 4u;
+const uint DIM = 128u;
+
+layout(set = 0, binding = 0) readonly buffer KBuf { float k[]; } kb;     // [n_tok][DIM], cruas
+layout(set = 0, binding = 1) buffer ABuf { float a[]; } ab;              // [POOL][DIM]
+layout(set = 0, binding = 2) readonly buffer WBuf { float w[]; } wb;     // [DIM]
+layout(set = 0, binding = 3) readonly buffer FBuf { float f[]; } fb;     // [32]
+layout(set = 0, binding = 4) writeonly buffer CBuf { uint c[]; } cb;     // f16: [blocos][DIM / 2]
+
+layout(push_constant) uniform PC {
+    uint total_len;   // posições no cache depois do passo
+    uint n_tok;
+    uint modo;
+    float eps;
+} pc;
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint pos0 = pc.total_len - pc.n_tok;
+    if (pc.modo == 1u) {
+        uint n = min(pc.n_tok, POOL);
+        if (gl_WorkGroupID.x >= n) { return; }
+        uint p = pc.total_len - n + gl_WorkGroupID.x;
+        for (uint i = 0u; i < 2u; i++) {
+            uint d = lane + 64u * i;
+            ab.a[(p % POOL) * DIM + d] = kb.k[(p - pos0) * DIM + d];
+        }
+        return;
+    }
+    uint b = pos0 / POOL + gl_WorkGroupID.x;
+    if ((b + 1u) * POOL > pc.total_len) { return; }
+    vec2 v = vec2(0.0);   // dimensões `lane` e `lane + 64`
+    for (uint m = 0u; m < POOL; m++) {
+        uint p = b * POOL + m;
+        for (uint i = 0u; i < 2u; i++) {
+            uint d = lane + 64u * i;
+            v[i] += p < pos0 ? ab.a[m * DIM + d] : kb.k[(p - pos0) * DIM + d];
+        }
+    }
+    v /= float(POOL);
+    float ss = subgroupAdd(dot(v, v));
+    v *= inversesqrt(ss / float(DIM) + pc.eps) * vec2(wb.w[lane], wb.w[lane + 64u]);
+
+    // RoPE NEOX nas 64 primeiras dimensões: o par de `i` é `i + 32`, a lane `lane ^ 32`.
+    float outro = subgroupShuffleXor(v.x, 32u);
+    float th = float(b * POOL) * fb.f[lane & 31u];
+    v.x = lane < 32u ? v.x * cos(th) - outro * sin(th) : outro * sin(th) + v.x * cos(th);
+
+    vec2 viz = subgroupShuffleXor(v, 1u);
+    if ((lane & 1u) == 0u) {
+        cb.c[b * (DIM / 2u) + (lane >> 1u)] = packHalf2x16(vec2(v.x, viz.x));
+        cb.c[b * (DIM / 2u) + 32u + (lane >> 1u)] = packHalf2x16(vec2(v.y, viz.y));
+    }
+}
