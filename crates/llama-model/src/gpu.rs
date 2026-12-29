@@ -157,6 +157,8 @@ pub struct MtpRaw<'a> {
     pub eh_proj: QTensor<'a>,
     /// A camada de decoder do bloco, com a mesma forma das camadas normais.
     pub layer: GpuLayerRaw<'a>,
+    /// Mistura final do bloco no Qwen4.
+    pub hc_final: Option<HcRaw<'a>>,
 }
 
 impl<'a> GpuRawWeights<'a> {
@@ -234,10 +236,12 @@ impl<'a> GpuRawWeights<'a> {
         // No MoE o FFN denso da camada é o expert compartilhado.
         let shexp = if cfg.moe.is_some() { "_shexp" } else { "" };
         let n_hc = cfg.qwen4.as_ref().map_or(0, |q| q.n_hc);
-        let mut layers = Vec::with_capacity(cfg.n_layer);
-        for l in 0..cfg.n_layer {
+        // No Qwen4 o bloco MTP é uma camada de atenção como as outras, com experts e tudo.
+        let mtp_igual = cfg.qwen4.is_some() && cfg.n_layer_nextn > 0;
+        let mut layers = Vec::with_capacity(cfg.n_layer + 1);
+        for l in 0..cfg.n_layer + usize::from(mtp_igual) {
             let p = |s: &str| format!("blk.{l}.{s}");
-            let linear = cfg.delta_net.as_ref().is_some_and(|d| d.eh_linear(l));
+            let linear = l < cfg.n_layer && cfg.delta_net.as_ref().is_some_and(|d| d.eh_linear(l));
             let mixer = if let (true, Some(dn)) = (linear, cfg.delta_net.as_ref()) {
                 let key_dim = dn.d_state * dn.n_k_heads;
                 let value_dim = dn.head_v_dim() * dn.n_v_heads;
@@ -326,7 +330,19 @@ impl<'a> GpuRawWeights<'a> {
         // o bloco MTP é de atenção mesmo nas posições que seriam de atenção linear.
         // shortcut: o bloco MTP do MoE (qwen35moe) tem experts e só o MTP denso está
         // implementado; ele fica de fora e o servidor segue sem MTP.
-        let mtp = if cfg.n_layer_nextn > 0 && cfg.moe.is_none() {
+        let mtp = if mtp_igual {
+            let p = |s: &str| format!("blk.{}.nextn.{s}.weight", cfg.n_layer);
+            layers
+                .pop()
+                .map(|layer| {
+                    Ok::<_, ModelError>(MtpRaw {
+                        eh_proj: read(&p("eh_proj"), cfg.n_embd * 2, cfg.n_embd)?,
+                        layer,
+                        hc_final: hc(&p("hc_head_down"), &p("hc_head_up"), 0)?,
+                    })
+                })
+                .transpose()?
+        } else if cfg.n_layer_nextn > 0 && cfg.moe.is_none() {
             let l = cfg.n_layer;
             let p = |s: &str| format!("blk.{l}.{s}");
             let q_out = if cfg.delta_net.is_some() {
@@ -353,6 +369,7 @@ impl<'a> GpuRawWeights<'a> {
                     moe: None,
                     hc: None,
                 },
+                hc_final: None,
             })
         } else {
             None
@@ -602,6 +619,11 @@ pub trait GpuResidentDecode {
         Err(ModelError::Gpu("backend sem cabeça MTP".into()))
     }
 
+    /// Se o MTP ainda rende com `pos` posições no cache — ver [`mtp_compensa`].
+    fn mtp_compensa(&self, pos: usize) -> bool {
+        mtp_compensa(pos)
+    }
+
     /// Processa os [`VERIFY_TOK`] tokens de uma verificação nas posições `pos0..` e
     /// devolve os logits de **todos**, concatenados (`VERIFY_TOK × vocab`, o primeiro
     /// token primeiro).
@@ -667,11 +689,12 @@ impl<'a> GpuAuxWeights<'a> {
         // Largura das normas da camada: uma por stream residual.
         let largo = cfg.qwen4.as_ref().map_or(1, |q| q.n_hc) * cfg.n_embd;
 
-        let mut layers = Vec::with_capacity(cfg.n_layer);
-        for l in 0..cfg.n_layer {
+        let mtp_igual = cfg.qwen4.is_some() && cfg.n_layer_nextn > 0;
+        let mut layers = Vec::with_capacity(cfg.n_layer + 1);
+        for l in 0..cfg.n_layer + usize::from(mtp_igual) {
             let p = |s: &str| format!("blk.{l}.{s}");
             let dn = cfg.delta_net.as_ref();
-            let linear = dn.is_some_and(|d| d.eh_linear(l));
+            let linear = l < cfg.n_layer && dn.is_some_and(|d| d.eh_linear(l));
             // No qwen35 a segunda norma se chama `post_attention_norm`; nas arquiteturas
             // densas, `ffn_norm`. As duas ficam no mesmo lugar do esqueleto da camada.
             let segunda_norma = if dn.is_some() {
@@ -764,7 +787,20 @@ impl<'a> GpuAuxWeights<'a> {
         // Auxiliares do bloco MTP — ver `MtpRaw` para o porquê de ele ser sempre de atenção.
         // shortcut: o bloco MTP do MoE (qwen35moe) tem experts e só o MTP denso está
         // implementado; ele fica de fora e o servidor segue sem MTP.
-        let mtp = if cfg.n_layer_nextn > 0 && cfg.moe.is_none() {
+        let mtp = if mtp_igual {
+            let p = |s: &str| format!("blk.{}.nextn.{s}.weight", cfg.n_layer);
+            layers
+                .pop()
+                .map(|layer| {
+                    Ok::<_, ModelError>(MtpAux {
+                        enorm: f32s(&p("enorm"), cfg.n_embd)?,
+                        hnorm: f32s(&p("hnorm"), largo)?,
+                        shared_head_norm: f32s(&p("hc_head_norm"), largo)?,
+                        layer,
+                    })
+                })
+                .transpose()?
+        } else if cfg.n_layer_nextn > 0 && cfg.moe.is_none() {
             let l = cfg.n_layer;
             let p = |s: &str| format!("blk.{l}.{s}");
             let dn = cfg.delta_net.as_ref();
@@ -918,7 +954,7 @@ fn gerar_ids_residente(
         }
 
         // `next` vai para a posição `pos`; o verify escreve dali até `pos + VERIFY_TOK - 1`.
-        if usar_mtp && pos + VERIFY_TOK <= config.ctx && mtp_compensa(pos) {
+        if usar_mtp && pos + VERIFY_TOK <= config.ctx && gpu.mtp_compensa(pos) {
             let passo = passo_mtp(gpu, sampler, rng, next, hidden, pos, config.vocab)?;
             pos = passo.pos;
             hidden = passo.hidden;

@@ -610,6 +610,39 @@ impl Qsa {
     }
 }
 
+/// Bloco MTP do Qwen4. A camada dele é a última de `qw`/`aux`, depois das do shard, e passa
+/// pelo mesmo plano que elas; aqui fica só o que o bloco tem de próprio.
+pub(crate) struct MtpQwen4 {
+    pub eh_proj: QWeight,
+    pub hc_final: HcQ,
+    pub enorm: Buf,
+    pub hnorm: Buf,
+    pub norma_final: Buf,
+    /// Embedding do token amostrado, vindo do host.
+    pub emb_stage: Buf,
+    pub b_emb: Buf,
+    /// Stream residual do tronco (ou do próprio bloco, na segunda proposta).
+    pub b_h: Buf,
+    pub b_en: Buf,
+    pub b_hn: Buf,
+    pub len: RefCell<usize>,
+}
+
+impl MtpQwen4 {
+    fn bufs(&self) -> [&Buf; 8] {
+        [
+            &self.enorm,
+            &self.hnorm,
+            &self.norma_final,
+            &self.emb_stage,
+            &self.b_emb,
+            &self.b_h,
+            &self.b_en,
+            &self.b_hn,
+        ]
+    }
+}
+
 /// Ativações das hyper-connections.
 pub(crate) struct HcBufs {
     /// Saída do `down`: [posto + n_hc]. As `n_hc` últimas valem até a soma do residual.
@@ -628,6 +661,8 @@ pub(crate) struct PleBufs {
     pub conv: Buf,
     /// Estado recorrente: [n_hc * n_embd][historico].
     pub hist: Buf,
+    /// Histórico depois de cada token do verify menos o último, para o rollback do MTP.
+    pub hist_snap: Vec<Buf>,
     /// Vetores dos tokens do passo, escritos pelo host e copiados para `emb`.
     pub stage: Buf,
     pub emb: Buf,
@@ -1367,6 +1402,7 @@ pub(crate) struct ResidentState<'w> {
     /// Cabeça de multi-token prediction residente, quando o backend foi construído com
     /// MTP ligado — ver [`ResidentForward::new_shard_com`].
     pub mtp: Option<MtpBufs>,
+    pub mtp_qwen4: Option<MtpQwen4>,
     pub mtp_plan: Vec<PlannedOp>,
     pub mtp_barreiras: Vec<bool>,
     /// Command buffer gravado **uma vez** com as cópias de volta dos snapshots. O
@@ -1381,6 +1417,35 @@ pub(crate) struct ResidentState<'w> {
     pub token_fence: vk::Fence,
     /// Perfilamento por op via timestamp queries. `Some` só com LLAMA_RS_PROFILE=1.
     pub prof: Option<Prof>,
+}
+
+/// O que a gravação da cabeça MTP usa, qualquer que seja a arquitetura do bloco.
+struct Cabeca<'s> {
+    emb_stage: &'s Buf,
+    b_h: &'s Buf,
+    /// Stream residual do próprio bloco, que a segunda proposta realimenta.
+    b_x: &'s Buf,
+    len: &'s RefCell<usize>,
+}
+
+impl ResidentState<'_> {
+    fn cabeca(&self) -> Option<Cabeca<'_>> {
+        if let Some(m) = &self.mtp {
+            return Some(Cabeca {
+                emb_stage: &m.emb_stage,
+                b_h: &m.b_h,
+                b_x: &m.b_x,
+                len: &m.len,
+            });
+        }
+        // No Qwen4 o bloco roda sobre o `b_x` do modelo, que o verify seguinte reescreve.
+        self.mtp_qwen4.as_ref().map(|m| Cabeca {
+            emb_stage: &m.emb_stage,
+            b_h: &m.b_h,
+            b_x: &self.b_x,
+            len: &m.len,
+        })
+    }
 }
 
 /// Acumulador de tempo de GPU por operação do plano, medido com timestamp queries.
@@ -2152,7 +2217,12 @@ impl<'ctx> ResidentForward<'ctx> {
                 })
             };
             let mut qw = Vec::with_capacity(cfg.n_layer);
-            for lw in &raw.layers[shard.first_layer..shard.end_layer] {
+            let mtp_qwen4 = mtp && shard.is_last() && config.qwen4.is_some();
+            let camada_mtp = raw.mtp.as_ref().filter(|_| mtp_qwen4).map(|m| &m.layer);
+            for lw in raw.layers[shard.first_layer..shard.end_layer]
+                .iter()
+                .chain(camada_mtp)
+            {
                 let mixer = match &lw.mixer {
                     llama_model::MixerRaw::Attn {
                         attn_q,
@@ -2254,7 +2324,11 @@ impl<'ctx> ResidentForward<'ctx> {
             };
             let fase_aux = llama_model::perfil_carga::Fase::nova("aux → VRAM");
             let mut aux_buf = Vec::with_capacity(cfg.n_layer);
-            for al in &aux.layers[shard.first_layer..shard.end_layer] {
+            let camada_mtp = aux.mtp.as_ref().filter(|_| mtp_qwen4).map(|m| &m.layer);
+            for al in aux.layers[shard.first_layer..shard.end_layer]
+                .iter()
+                .chain(camada_mtp)
+            {
                 aux_buf.push(LayerAux {
                     attn_norm: mk(&mut upl, &al.attn_norm)?,
                     ffn_norm: mk(&mut upl, &al.ffn_norm)?,
@@ -2415,6 +2489,9 @@ impl<'ctx> ResidentForward<'ctx> {
                         norm_conv: mk(&mut upl, &p.norm_conv)?,
                         conv: mk(&mut upl, &p.conv)?,
                         hist: mk(&mut upl, &vec![0f32; largo * q.ple.historico()])?,
+                        hist_snap: (0..if mtp { VERIFY_TOK - 1 } else { 0 })
+                            .map(|_| nf1(largo * q.ple.historico()))
+                            .collect::<Result<_, _>>()?,
                         stage: Buf::host(ctx, phys, d, bytes)?,
                         emb: nf(config.n_embd)?,
                         b_key: nf(largo)?,
@@ -2429,7 +2506,30 @@ impl<'ctx> ResidentForward<'ctx> {
 
             // Cabeça MTP: só no shard que tem a norma final, porque é dele o hidden que ela
             // combina com o embedding. Assim ela roda inteira numa GPU, sem tráfego extra.
-            let mtp_bufs = match (mtp && shard.is_last(), raw.mtp.as_ref(), aux.mtp.as_ref()) {
+            let bloco_mtp = match (mtp_qwen4, raw.mtp.as_ref(), aux.mtp.as_ref()) {
+                (true, Some(r), Some(a)) => Some(MtpQwen4 {
+                    eh_proj: up_q(&mut upl, &r.eh_proj, config.n_embd * 2, config.n_embd)?,
+                    hc_final: up_hc(
+                        &mut upl,
+                        r.hc_final
+                            .as_ref()
+                            .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?,
+                        0,
+                    )?,
+                    enorm: mk(&mut upl, &a.enorm)?,
+                    hnorm: mk(&mut upl, &a.hnorm)?,
+                    norma_final: mk(&mut upl, &a.shared_head_norm)?,
+                    emb_stage: Buf::host(ctx, phys, d, (config.n_embd * 4) as vk::DeviceSize)?,
+                    b_emb: nf1(config.n_embd)?,
+                    b_h: nf1(largo)?,
+                    b_en: nf1(config.n_embd)?,
+                    b_hn: nf1(largo)?,
+                    len: RefCell::new(0),
+                }),
+                _ => None,
+            };
+            let mtp_denso = mtp && shard.is_last() && !mtp_qwen4;
+            let mtp_bufs = match (mtp_denso, raw.mtp.as_ref(), aux.mtp.as_ref()) {
                 (true, Some(mraw), Some(maux)) => {
                     let llama_model::MixerRaw::Attn {
                         attn_q,
@@ -2639,6 +2739,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 plan_verify: Vec::new(),
                 barreiras_verify: Vec::new(),
                 mtp: mtp_bufs,
+                mtp_qwen4: bloco_mtp,
                 mtp_plan: Vec::new(),
                 mtp_barreiras: Vec::new(),
                 rollback_cmds: Vec::new(),
@@ -2673,7 +2774,11 @@ impl<'ctx> ResidentForward<'ctx> {
         } else {
             Vec::new()
         };
-        let plan_mtp = me.build_plan_mtp()?;
+        let plan_mtp = if me.state.as_ref().is_some_and(|st| st.mtp_qwen4.is_some()) {
+            me.build_plan_parte(Modo::Decode, 1, true)?
+        } else {
+            me.build_plan_mtp()?
+        };
         // Perfilamento opcional: 1 timestamp antes do plano + 1 depois de cada op, então
         // o pool é dimensionado pelo **maior** dos planos — o do bloco de prefill tem
         // mais ops que o do decode, porque a recorrência do delta-net vira um dispatch por
@@ -2811,6 +2916,10 @@ impl<'ctx> ResidentForward<'ctx> {
                                 .map(|s| (s.buffer, dn.janela.buffer, dn.janela.size)),
                         )
                 })
+                .chain(st.ple.iter().filter_map(|p| {
+                    let s = p.hist_snap.get(ponto)?;
+                    Some((s.buffer, p.hist.buffer, p.hist.size))
+                }))
                 .collect();
             if copias.is_empty() {
                 return Ok(());
@@ -3665,7 +3774,9 @@ impl<'ctx> ResidentForward<'ctx> {
                 let mut v = Vec::with_capacity(20);
                 v.extend_from_slice(&u(dn_cfg.head_v_dim()).to_le_bytes());
                 v.extend_from_slice(&u(heads_v).to_le_bytes());
-                v.extend_from_slice(&1u32.to_le_bytes()); // modo: norma gated
+                // Modo: norma gated, com silu ou (Qwen4) sigmoid.
+                let modo_norma = if c.qwen4.is_some() { 3u32 } else { 1 };
+                v.extend_from_slice(&modo_norma.to_le_bytes());
                 v.extend_from_slice(&eps.to_le_bytes());
                 v.extend_from_slice(&u(dn_cfg.head_v_dim()).to_le_bytes()); // stride
                 v
@@ -3959,9 +4070,10 @@ impl<'ctx> ResidentForward<'ctx> {
                 PlannedOp::Copia { src, dst, bytes } => {
                     (vec![(*src, 0, *bytes)], vec![(*dst, 0, *bytes)])
                 }
-                PlannedOp::CopiaHidden => match st.mtp.as_ref() {
-                    Some(m) => (vec![tudo(&st.b_x)], vec![tudo(&m.b_h)]),
-                    None => (Vec::new(), Vec::new()),
+                PlannedOp::CopiaHidden => match (&st.mtp, &st.mtp_qwen4) {
+                    (Some(m), _) => (vec![tudo(&st.b_x)], vec![tudo(&m.b_h)]),
+                    (_, Some(m)) => (vec![tudo(&st.b_x)], vec![tudo(&m.b_h)]),
+                    _ => (Vec::new(), Vec::new()),
                 },
                 // A op declara as faixas dos **dois** caminhos, inclusive o buffer de
                 // parciais: ele é reusado por todas as camadas de atenção, e sem
@@ -4328,68 +4440,8 @@ impl<'ctx> ResidentForward<'ctx> {
                 PlannedOp::Dispatch { .. } => {
                     self.gravar_dispatch(cmd, op, c, pos, total_len, 1, 1);
                 }
-                PlannedOp::Atencao {
-                    reduce,
-                    qsa: Some(qsa),
-                    ..
-                } if total_len > QSA_ATE && qsa_ligada() => {
-                    self.gravar_dispatch(cmd, &qsa.score, c, pos, total_len, 1, 1);
-                    self.full_barrier(cmd);
-                    self.gravar_dispatch(cmd, &qsa.topk, c, pos, total_len, 1, 1);
-                    self.full_barrier(cmd);
-                    // A lista tem tamanho fixo: no decode, 4 fatias espalham as 16 cabeças
-                    // pelos 60 CUs; no bloco os tokens já bastam.
-                    let n_split = if n_tok == 1 { 4 } else { 1 };
-                    if let Some((ops, bits)) = &qsa.uniao {
-                        d.cmd_fill_buffer(cmd, *bits, 0, vk::WHOLE_SIZE, 0);
-                        for op in ops {
-                            self.full_barrier(cmd);
-                            self.gravar_dispatch(cmd, op, c, pos, total_len, n_split, n_split);
-                        }
-                    } else {
-                        self.gravar_dispatch(cmd, &qsa.attn, c, pos, total_len, n_split, n_split);
-                    }
-                    self.full_barrier(cmd);
-                    self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
-                }
-                PlannedOp::Atencao {
-                    curto,
-                    split,
-                    reduce,
-                    bloco: Some(bloco),
-                    ..
-                } => {
-                    // Bloco de prefill: o tile de Q divide o KV; sempre pela redução.
-                    let wgs = match bloco.as_ref() {
-                        PlannedOp::Dispatch {
-                            groups, groups_y, ..
-                        } => groups * groups_y,
-                        _ => 1,
-                    };
-                    let _ = (curto, split);
-                    let n_split = splits_do_bloco(total_len, wgs);
-                    self.gravar_dispatch(cmd, bloco, c, pos, total_len, n_split, n_split);
-                    self.full_barrier(cmd);
-                    self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
-                }
-                PlannedOp::Atencao {
-                    curto,
-                    split,
-                    reduce,
-                    bloco: None,
-                    ..
-                } => {
-                    // Contexto curto: um workgroup por cabeça, como sempre foi. Longo: o
-                    // KV fatiado entre `n_split` workgroups e a redução dos parciais.
-                    let n_split = splits_do_kv(total_len);
-                    if n_split <= 1 {
-                        self.gravar_dispatch(cmd, curto, c, pos, total_len, 1, 1);
-                    } else {
-                        self.gravar_dispatch(cmd, split, c, pos, total_len, n_split, n_split);
-                        // A redução lê o que as fatias acabaram de escrever.
-                        self.full_barrier(cmd);
-                        self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
-                    }
+                PlannedOp::Atencao { .. } => {
+                    self.gravar_atencao(cmd, op, c, pos, total_len, n_tok);
                 }
             }
             if let Some(pf) = prof {
@@ -4441,6 +4493,85 @@ impl<'ctx> ResidentForward<'ctx> {
         Ok(cmd)
     }
 
+    /// Grava a atenção pelo caminho que o comprimento do contexto pede.
+    fn gravar_atencao(
+        &self,
+        cmd: vk::CommandBuffer,
+        op: &PlannedOp,
+        c: &Cfg,
+        pos: usize,
+        total_len: u32,
+        n_tok: usize,
+    ) {
+        let d = &self.dev.device;
+        match op {
+            PlannedOp::Atencao {
+                reduce,
+                qsa: Some(qsa),
+                ..
+            } if total_len > QSA_ATE && qsa_ligada() => {
+                self.gravar_dispatch(cmd, &qsa.score, c, pos, total_len, 1, 1);
+                self.full_barrier(cmd);
+                self.gravar_dispatch(cmd, &qsa.topk, c, pos, total_len, 1, 1);
+                self.full_barrier(cmd);
+                // A lista tem tamanho fixo: no decode, 4 fatias espalham as 16 cabeças
+                // pelos 60 CUs; no bloco os tokens já bastam.
+                let n_split = if n_tok == 1 { 4 } else { 1 };
+                if let Some((ops, bits)) = &qsa.uniao {
+                    d.cmd_fill_buffer(cmd, *bits, 0, vk::WHOLE_SIZE, 0);
+                    for op in ops {
+                        self.full_barrier(cmd);
+                        self.gravar_dispatch(cmd, op, c, pos, total_len, n_split, n_split);
+                    }
+                } else {
+                    self.gravar_dispatch(cmd, &qsa.attn, c, pos, total_len, n_split, n_split);
+                }
+                self.full_barrier(cmd);
+                self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
+            }
+            PlannedOp::Atencao {
+                curto,
+                split,
+                reduce,
+                bloco: Some(bloco),
+                ..
+            } => {
+                // Bloco de prefill: o tile de Q divide o KV; sempre pela redução.
+                let wgs = match bloco.as_ref() {
+                    PlannedOp::Dispatch {
+                        groups, groups_y, ..
+                    } => groups * groups_y,
+                    _ => 1,
+                };
+                let _ = (curto, split);
+                let n_split = splits_do_bloco(total_len, wgs);
+                self.gravar_dispatch(cmd, bloco, c, pos, total_len, n_split, n_split);
+                self.full_barrier(cmd);
+                self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
+            }
+            PlannedOp::Atencao {
+                curto,
+                split,
+                reduce,
+                bloco: None,
+                ..
+            } => {
+                // Contexto curto: um workgroup por cabeça, como sempre foi. Longo: o
+                // KV fatiado entre `n_split` workgroups e a redução dos parciais.
+                let n_split = splits_do_kv(total_len);
+                if n_split <= 1 {
+                    self.gravar_dispatch(cmd, curto, c, pos, total_len, 1, 1);
+                } else {
+                    self.gravar_dispatch(cmd, split, c, pos, total_len, n_split, n_split);
+                    // A redução lê o que as fatias acabaram de escrever.
+                    self.full_barrier(cmd);
+                    self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Camada de n-gramas: registra os tokens do passo, calcula os hashes e deixa os vetores
     /// lidos do disco no staging. No-op fora do shard que tem a camada.
     fn preparar_ple(
@@ -4478,7 +4609,7 @@ impl<'ctx> ResidentForward<'ctx> {
         let d = &self.dev.device;
         let st = self.state.as_ref().expect("record_mtp requer state");
         let c = &st.cfg;
-        let Some(m) = st.mtp.as_ref() else { return };
+        let Some(m) = st.cabeca() else { return };
         let pos = *m.len.borrow();
         let total_len = (pos + 1) as u32;
 
@@ -4507,31 +4638,20 @@ impl<'ctx> ResidentForward<'ctx> {
                     let (src, src_offset) = if hidden_idx == llama_model::HIDDEN_CABECA {
                         (m.b_x.buffer, 0)
                     } else {
-                        (st.b_x.buffer, (hidden_idx * c.n_embd * 4) as vk::DeviceSize)
+                        let off = (hidden_idx * c.largura() * 4) as vk::DeviceSize;
+                        (st.b_x.buffer, off)
                     };
                     let region = vk::BufferCopy {
                         src_offset,
                         dst_offset: 0,
-                        size: (c.n_embd * 4) as vk::DeviceSize,
+                        size: (c.largura() * 4) as vk::DeviceSize,
                     };
                     // `b_x` cobre `n_embd * nblk` floats e `hidden_idx` é menor
                     // que o bloco do último passo (ou o sentinel, que lê `m.b_x` em 0).
                     d.cmd_copy_buffer(cmd, src, m.b_h.buffer, &[region]);
                 }
-                PlannedOp::Atencao {
-                    curto,
-                    split,
-                    reduce,
-                    ..
-                } => {
-                    let n_split = splits_do_kv(total_len);
-                    if n_split <= 1 {
-                        self.gravar_dispatch(cmd, curto, c, pos, total_len, 1, 1);
-                    } else {
-                        self.gravar_dispatch(cmd, split, c, pos, total_len, n_split, n_split);
-                        self.full_barrier(cmd);
-                        self.gravar_dispatch(cmd, reduce, c, pos, total_len, 1, n_split);
-                    }
+                PlannedOp::Atencao { .. } => {
+                    self.gravar_atencao(cmd, op, c, pos, total_len, 1);
                 }
                 // O plano da cabeça não faz embedding lookup.
                 PlannedOp::Embed => {}
@@ -4568,7 +4688,7 @@ impl<'ctx> ResidentForward<'ctx> {
             .as_ref()
             .ok_or(MatmulError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
         let faltando = || MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT);
-        let m = st.mtp.as_ref().ok_or_else(faltando)?;
+        let m = st.cabeca().ok_or_else(faltando)?;
         if st.mtp_plan.is_empty() || emb.len() != st.cfg.n_embd {
             return Err(faltando());
         }
@@ -4830,6 +4950,17 @@ impl<'ctx> ResidentForward<'ctx> {
 
     /// [`Self::build_plan`] com a largura do bloco explícita — o plano do resto do prefill.
     fn build_plan_n(&self, modo: Modo, n_tok: usize) -> Result<Vec<PlannedOp>, MatmulError> {
+        self.build_plan_parte(modo, n_tok, false)
+    }
+
+    /// `cabeca`: em vez das camadas do shard, o bloco MTP do Qwen4 — o prólogo dele, a camada
+    /// (a última de `qw`), a mistura final própria e a projeção de vocabulário do modelo.
+    fn build_plan_parte(
+        &self,
+        modo: Modo,
+        n_tok: usize,
+        cabeca: bool,
+    ) -> Result<Vec<PlannedOp>, MatmulError> {
         use crate::pipeline::PushConstants;
         let st = self
             .state
@@ -5081,7 +5212,22 @@ impl<'ctx> ResidentForward<'ctx> {
         // Presente em todos os shards: no primeiro copia a linha do token da tabela de
         // embedding; nos demais copia a stream residual vinda da GPU anterior. Nos dois
         // casos o host escreve em `embd_stage` e a cópia entra no command buffer do token.
-        plan.push(PlannedOp::Embed);
+        let bloco_mtp = st.mtp_qwen4.as_ref().filter(|_| cabeca);
+        if let Some(m) = bloco_mtp {
+            plan.extend(self.prologo_mtp(st, m)?);
+            // As 4 colunas (uma por stream) cabem na largura mínima do GEMM; as outras 28
+            // calculam lixo em posições de `b_x` que ninguém lê.
+            plan.push(mv_gen(
+                &m.eh_proj,
+                &st.b_x,
+                (&st.b_xq, &st.b_xd),
+                32,
+                2 * c.n_embd,
+                c.n_embd,
+            )?);
+        } else {
+            plan.push(PlannedOp::Embed);
+        }
 
         // Diagnóstico: `LLAMA_RS_STOP_LAYER=N` executa só as N primeiras camadas do
         // shard. Com N=0 o token sai do embedding direto para a projeção final, o que dá
@@ -5098,8 +5244,13 @@ impl<'ctx> ResidentForward<'ctx> {
                 .iter()
                 .map(|l| !matches!(l.mixer, MixerQ::Delta { .. })),
         );
-        for l in 0..c.n_layer {
-            if parar_em.is_some_and(|n| l >= n) {
+        let camadas = if cabeca {
+            c.n_layer..c.n_layer + 1
+        } else {
+            0..c.n_layer
+        };
+        for l in camadas {
+            if !cabeca && parar_em.is_some_and(|n| l >= n) {
                 break;
             }
             let lq = &st.qw[l];
@@ -5109,7 +5260,7 @@ impl<'ctx> ResidentForward<'ctx> {
             // anterior** (`b_ffn`), que antes era um `Add` próprio no fim do laço: com
             // `l == 0` não há o que somar, porque `b_x` acabou de vir do embedding (ou da
             // GPU anterior, nos shards seguintes).
-            let residual = (l > 0).then_some(&st.b_ffn);
+            let residual = (l > 0 && !cabeca).then_some(&st.b_ffn);
             if let Some([hc, _]) = &lq.hc {
                 let camada = c.shard.first_layer + l;
                 let ple = st.ple.as_ref().zip(c.qwen4.as_ref());
@@ -5119,7 +5270,7 @@ impl<'ctx> ResidentForward<'ctx> {
                         if let Some(r) = residual {
                             plan.push(self.op_hc_norm(st, Some(r), n_tok)?);
                         }
-                        plan.extend(self.plano_ple(st, p, q, n_tok)?);
+                        plan.extend(self.plano_ple(st, p, q, n_tok, modo)?);
                         plan.extend(self.plano_hc(st, hc, &la.attn_norm, None, n_tok, &mv_com)?);
                     }
                     None => {
@@ -5396,7 +5547,7 @@ impl<'ctx> ResidentForward<'ctx> {
                         )?,
                         attn: atencao_lista(PipeId::QsaAttn, (kc, vc, &b.sel))?,
                         uniao: match &b.uniao {
-                            Some(u) if n_tok > 1 && slot >= st.kv_na_vram => {
+                            Some(u) if modo == Modo::Batch && slot >= st.kv_na_vram => {
                                 let passo = |pipe: PipeId, grupos: usize| {
                                     mk(
                                         pipe,
@@ -5528,7 +5679,10 @@ impl<'ctx> ResidentForward<'ctx> {
                 .as_ref()
                 .ok_or(MatmulError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
             // Norma final, absorvendo o residual do FFN da última camada.
-            if let Some(hc) = &st.hc_final {
+            if let Some(m) = bloco_mtp {
+                let r = Some(&st.b_ffn);
+                plan.extend(self.plano_hc(st, &m.hc_final, &m.norma_final, r, n_tok, &mv_com)?);
+            } else if let Some(hc) = &st.hc_final {
                 let residual = rodou_camada.then_some(&st.b_ffn);
                 plan.extend(self.plano_hc(
                     st,
@@ -5689,6 +5843,61 @@ impl<'ctx> ResidentForward<'ctx> {
         ])
     }
 
+    /// Entrada do bloco MTP do Qwen4: por stream, `[enorm(emb) ; hnorm(h)_s]` já em int8 nas
+    /// colunas de `b_xq`/`b_xd` que o `eh_proj` lê. A `hnorm` é uma norma só sobre a stream
+    /// inteira (os `n_hc` streams juntos).
+    fn prologo_mtp(
+        &self,
+        st: &ResidentState<'_>,
+        m: &MtpQwen4,
+    ) -> Result<Vec<PlannedOp>, MatmulError> {
+        let c = &st.cfg;
+        let n_hc = c.qwen4.as_ref().map_or(1, |q| q.n_hc);
+        let nb = |n: usize| (n * 4) as vk::DeviceSize;
+        let norma = |x: &Buf, w: &Buf, dst: &Buf, dim: usize| {
+            let mut v = Vec::with_capacity(20);
+            for n in [dim, 1, 2] {
+                v.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+            }
+            v.extend_from_slice(&c.rms_eps.to_le_bytes());
+            v.extend_from_slice(&u32::try_from(dim).unwrap_or(u32::MAX).to_le_bytes());
+            let binds = [
+                (x.buffer, 0, nb(dim)),
+                (w.buffer, 0, w.size),
+                (x.buffer, 0, nb(dim)),
+                (dst.buffer, 0, nb(dim)),
+            ];
+            self.mk_op(PipeId::DnNorm, &binds, 1, PushSpec::Static(v))
+        };
+        let mut plan = vec![
+            PlannedOp::CopiaHidden,
+            PlannedOp::Copia {
+                src: m.emb_stage.buffer,
+                dst: m.b_emb.buffer,
+                bytes: nb(c.n_embd),
+            },
+            norma(&m.b_emb, &m.enorm, &m.b_en, c.n_embd)?,
+            norma(&m.b_h, &m.hnorm, &m.b_hn, c.largura())?,
+        ];
+        let blocos = c.n_embd / 32;
+        for s in 0..n_hc {
+            for (metade, src, off) in [(0, &m.b_en, 0), (1, &m.b_hn, s * c.n_embd)] {
+                let b = (s * 2 + metade) * blocos;
+                plan.push(self.mk_op(
+                    PipeId::QuantizeX,
+                    &[
+                        (src.buffer, nb(off), nb(c.n_embd)),
+                        (st.b_xq.buffer, nb(b * 8), nb(blocos * 8)),
+                        (st.b_xd.buffer, nb(b), nb(blocos)),
+                    ],
+                    Self::groups_for(blocos),
+                    push_u32(&[c.n_embd, 0, 0]),
+                )?);
+            }
+        }
+        Ok(plan)
+    }
+
     /// Soma do residual nos streams e somas parciais dos quadrados — ver `hc_norm.comp`.
     fn op_hc_norm(
         &self,
@@ -5804,6 +6013,7 @@ impl<'ctx> ResidentForward<'ctx> {
         p: &PleBufs,
         q: &llama_model::Qwen4Config,
         n_tok: usize,
+        modo: Modo,
     ) -> Result<Vec<PlannedOp>, MatmulError> {
         let c = &st.cfg;
         let nt = u32::try_from(n_tok).unwrap_or(1);
@@ -5829,7 +6039,7 @@ impl<'ctx> ResidentForward<'ctx> {
             push_gate.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
         }
         push_gate.extend_from_slice(&c.rms_eps.to_le_bytes());
-        Ok(vec![
+        let mut plan = vec![
             PlannedOp::Copia {
                 src: p.stage.buffer,
                 dst: p.emb.buffer,
@@ -5853,20 +6063,43 @@ impl<'ctx> ResidentForward<'ctx> {
                 )?,
                 nt,
             ),
-            self.mk_op(
+        ];
+        // O histórico da convolução é estado: no verify, um token por dispatch, com uma cópia
+        // dele entre os tokens para o rollback.
+        let (passos, por_passo) = if modo == Modo::Verify {
+            (n_tok, 1)
+        } else {
+            (1, n_tok)
+        };
+        let f = |n: usize| (n * por_passo * 4) as vk::DeviceSize;
+        for t in 0..passos {
+            if t > 0 {
+                let snap = p
+                    .hist_snap
+                    .get(t - 1)
+                    .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
+                plan.push(PlannedOp::Copia {
+                    src: p.hist.buffer,
+                    dst: snap.buffer,
+                    bytes: p.hist.size,
+                });
+            }
+            let em = |b: &Buf, n: usize| (b.buffer, f(n) * t as vk::DeviceSize, f(n));
+            plan.push(self.mk_op(
                 PipeId::PleConv,
                 &[
                     (p.hist.buffer, 0, p.hist.size),
-                    (p.b_value.buffer, 0, nbt(c.n_embd)),
-                    (p.gate.buffer, 0, nbt(q.n_hc * 2)),
+                    em(&p.b_value, c.n_embd),
+                    em(&p.gate, q.n_hc * 2),
                     (p.norm_conv.buffer, 0, p.norm_conv.size),
                     (p.conv.buffer, 0, p.conv.size),
-                    (st.b_x.buffer, 0, nbt(largo)),
+                    em(&st.b_x, largo),
                 ],
                 Self::groups_for(largo),
-                push_u32(&[c.n_embd, q.n_hc, n_tok]),
-            )?,
-        ])
+                push_u32(&[c.n_embd, q.n_hc, por_passo]),
+            )?);
+        }
+        Ok(plan)
     }
 
     /// Ops dos experts roteados de uma camada MoE, depois do expert compartilhado já ter
@@ -5964,7 +6197,8 @@ impl<'ctx> ResidentForward<'ctx> {
         // No bloco de prefill os slots são agrupados por expert (`moe_agrupado.comp`):
         // cada peso sai da memória uma vez para todos os tokens que o escolheram. No decode
         // (um token, 8 slots) o matvec por slot já lê cada peso uma vez.
-        let agrupar = n_tok > 1;
+        // No verify são só 3 tokens: quase todo slot é um expert diferente.
+        let agrupar = n_tok > VERIFY_TOK;
         let max_tiles = max_tiles_moe(mc.n_expert, slots);
         if agrupar {
             plan.push(self.mk_op(
@@ -7013,7 +7247,7 @@ impl<'ctx> ResidentForward<'ctx> {
             st.snap_len.set(None);
             // O KV-cache da cabeça MTP é dela: o conteúdo não precisa ser zerado (o
             // `total_len` da atenção limita o que se lê), só o contador.
-            if let Some(m) = st.mtp.as_ref() {
+            if let Some(m) = st.cabeca() {
                 *m.len.borrow_mut() = 0;
             }
             // Nas camadas de atenção linear não há comprimento de KV-cache para zerar: o
@@ -7076,6 +7310,11 @@ impl<'ctx> ResidentForward<'ctx> {
                 Err(e.into())
             }
         }
+    }
+
+    /// O corte do MTP em contexto fundo vem do custo da atenção densa no verify.
+    pub(crate) fn mtp_compensa_em(&self, pos: usize) -> bool {
+        self.state.as_ref().is_some_and(|st| st.qsa.is_some()) || llama_model::mtp_compensa(pos)
     }
 
     /// Com atenção esparsa o custo do bloco não cresce com o contexto, e o orçamento de
@@ -7244,6 +7483,9 @@ impl<'ctx> ResidentForward<'ctx> {
 }
 
 impl llama_model::GpuResidentDecode for ResidentForward<'_> {
+    fn mtp_compensa(&self, pos: usize) -> bool {
+        self.mtp_compensa_em(pos)
+    }
     fn decode(&self, token: u32, pos: usize) -> Result<Vec<f32>, llama_model::ModelError> {
         let logits = self
             .record_and_submit(&[token], pos, None, Modo::Decode)
@@ -7380,7 +7622,11 @@ impl Drop for ResidentForward<'_> {
                 h.lo.destroy(d);
                 h.gate.destroy(d);
             }
-            for b in st.ple.iter().flat_map(PleBufs::bufs) {
+            for b in st
+                .ple
+                .iter()
+                .flat_map(|p| p.bufs().into_iter().chain(&p.hist_snap))
+            {
                 b.destroy(d);
             }
             for b in st.kcache.iter().chain(&st.vcache) {
@@ -7454,6 +7700,14 @@ impl Drop for ResidentForward<'_> {
                 &st.logits_host,
             ] {
                 b.destroy(d);
+            }
+            if let Some(m) = st.mtp_qwen4 {
+                for b in m.bufs() {
+                    b.destroy(d);
+                }
+                for w in [m.eh_proj, m.hc_final.down, m.hc_final.up] {
+                    w.gpu.destroy(d);
+                }
             }
             if let Some(m) = st.mtp {
                 for w in [

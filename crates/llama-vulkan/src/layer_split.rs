@@ -107,11 +107,11 @@ impl<'ctx> LayerSplitForward<'ctx> {
                     ([f0, f1], true) => {
                         let bytes: Vec<u64> =
                             raw.layers.iter().map(|c| c.bytes_totais() as u64).collect();
-                        Some(ponto_por_folga(
-                            &bytes,
-                            raw.output.bytes.len() as u64,
-                            [*f0, *f1],
-                        ))
+                        // A cabeça MTP mora na segunda, com a projeção de saída.
+                        let cabeca = raw.mtp.as_ref().filter(|_| mtp);
+                        let extra = raw.output.bytes.len()
+                            + cabeca.map_or(0, |m| m.layer.bytes_totais() + m.eh_proj.bytes.len());
+                        Some(ponto_por_folga(&bytes, extra as u64, [*f0, *f1]))
                     }
                     _ => None,
                 };
@@ -280,6 +280,10 @@ impl<'ctx> LayerSplitForward<'ctx> {
 }
 
 impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
+    fn mtp_compensa(&self, pos: usize) -> bool {
+        self.shards.last().is_some_and(|s| s.mtp_compensa_em(pos))
+    }
+
     fn decode(&self, token: u32, pos: usize) -> Result<Vec<f32>, llama_model::ModelError> {
         self.decode_batch(&[token], pos)
     }
