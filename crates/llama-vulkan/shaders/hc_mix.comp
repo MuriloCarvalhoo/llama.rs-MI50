@@ -1,17 +1,25 @@
 #version 450
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_EXT_control_flow_attributes : require
 
 // Hyper-connections, passo 4: a média dos streams normalizados, cada um com o seu gate, é a
 // entrada do bloco (mixer, FFN ou projeção de saída) — em f32 e quantizada.
 //
 //   o[d] = 1/n_hc * sum_s( x[s][d] * escala[s] * w[s][d] * sigmoid(g[s][d]) )
+//
+// Uma lane por 4 dimensões: ela lê os 4 streams de uma vez (leituras desenroladas, todas em
+// voo ao mesmo tempo) e escreve um `int` do quantizado; o máximo do bloco de 32 é uma redução
+// sobre 8 lanes. Com uma lane por bloco de 32, as 128 leituras em série de uma wave só
+// custavam 65 µs por mistura — 5,2 ms por token.
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint N_HC = 4u;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { float x[]; } xb;
-layout(set = 0, binding = 1) readonly buffer WBuf { float w[]; } wb;
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 x[]; } xb;
+layout(set = 0, binding = 1) readonly buffer WBuf { vec4 w[]; } wb;
 layout(set = 0, binding = 2) readonly buffer PBuf { float p[]; } pb;
-layout(set = 0, binding = 3) readonly buffer GBuf { float g[]; } gb;   // [n_tok][n_hc][dim]
-layout(set = 0, binding = 4) buffer OBuf { float o[]; } ob;            // [n_tok][dim]
+layout(set = 0, binding = 3) readonly buffer GBuf { vec4 g[]; } gb;   // [n_tok][n_hc][dim]
+layout(set = 0, binding = 4) writeonly buffer OBuf { vec4 o[]; } ob;  // [n_tok][dim]
 layout(set = 0, binding = 5) writeonly buffer XqBuf { int xq[]; } xqb;
 layout(set = 0, binding = 6) writeonly buffer XdBuf { float xd[]; } xdb;
 
@@ -22,46 +30,31 @@ layout(push_constant) uniform PC {
     float eps;
 } pc;
 
-const uint MAX_HC = 8u;
+const uint PS = 32u / N_HC;   // parciais por stream (`NORM_P1_WG` = 32)
 
 void main() {
     uint t = gl_WorkGroupID.y;
-    uint n_blk = pc.dim / 32u;
-    uint b = gl_GlobalInvocationID.x;
-    if (b >= n_blk) { return; }
+    uint i4 = gl_GlobalInvocationID.x;
+    uint dim4 = pc.dim / 4u;
+    if (i4 >= dim4) { return; }
 
-    uint por_stream = pc.n_parciais / pc.n_hc;
-    float escala[MAX_HC];
-    for (uint s = 0u; s < pc.n_hc; s++) {
+    uint xoff = t * N_HC * dim4 + i4;
+    vec4 v = vec4(0.0);
+    [[unroll]] for (uint s = 0u; s < N_HC; s++) {
         float total = 0.0;
-        for (uint k = 0u; k < por_stream; k++) {
-            total += pb.p[t * pc.n_parciais + s * por_stream + k];
+        [[unroll]] for (uint k = 0u; k < PS; k++) {
+            total += pb.p[t * pc.n_parciais + s * PS + k];
         }
-        escala[s] = inversesqrt(total / float(pc.dim) + pc.eps) / float(pc.n_hc);
+        float escala = inversesqrt(total / float(pc.dim) + pc.eps);
+        v += xb.x[xoff + s * dim4] * wb.w[s * dim4 + i4]
+           * (escala / (1.0 + exp(-gb.g[xoff + s * dim4])));
     }
+    v /= float(N_HC);
+    ob.o[t * dim4 + i4] = v;
 
-    uint xoff = t * pc.n_hc * pc.dim;
-    uint base = t * pc.dim + b * 32u;
-    float amax = 0.0;
-    for (uint k = 0u; k < 32u; k++) {
-        uint d = b * 32u + k;
-        float v = 0.0;
-        for (uint s = 0u; s < pc.n_hc; s++) {
-            uint i = s * pc.dim + d;
-            v += xb.x[xoff + i] * escala[s] * wb.w[i] / (1.0 + exp(-gb.g[xoff + i]));
-        }
-        ob.o[base + k] = v;
-        amax = max(amax, abs(v));
-    }
-    float d_x = amax / 127.0;
-    float inv = d_x > 0.0 ? 1.0 / d_x : 0.0;
-    xdb.xd[t * n_blk + b] = d_x;
-    for (uint g = 0u; g < 8u; g++) {
-        int packed = 0;
-        for (uint j = 0u; j < 4u; j++) {
-            int q = clamp(int(round(ob.o[base + g * 4u + j] * inv)), -127, 127);
-            packed |= (q & 0xff) << (8u * j);
-        }
-        xqb.xq[(t * n_blk + b) * 8u + g] = packed;
-    }
+    vec4 a = abs(v);
+    float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+    ivec4 q = ivec4(round(v * (amax > 0.0 ? 127.0 / amax : 0.0))) & 0xFF;
+    xqb.xq[t * dim4 + i4] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+    if ((i4 & 7u) == 0u) { xdb.xd[(t * dim4 + i4) >> 3u] = amax / 127.0; }
 }

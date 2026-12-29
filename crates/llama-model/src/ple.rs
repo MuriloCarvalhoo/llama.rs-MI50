@@ -104,7 +104,7 @@ impl PleTabela {
             .collect();
         let partes: Vec<Vec<f32>> = linhas
             .par_iter()
-            .with_min_len(8)
+            .with_min_len(linhas.len() / 256 + 1)
             .map(|&l| {
                 if l >= self.n_linhas {
                     return Err(ModelError::Config(format!("{TENSOR}: linha {l} fora")));

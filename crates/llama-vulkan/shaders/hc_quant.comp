@@ -1,13 +1,16 @@
 #version 450
+#extension GL_KHR_shader_subgroup_clustered : enable
+#extension GL_EXT_control_flow_attributes : require
 
 // Hyper-connections, passo 2: norma por stream e quantização em int8 dos `n_hc * dim` valores,
-// para o `down` da mistura. Uma lane por bloco de 32, como o `norm_p2.comp`; o valor em f32
-// não é escrito porque o `hc_mix.comp` o refaz de `x`, `w` e das parciais.
+// para o `down` da mistura. O valor em f32 não é escrito porque o `hc_mix.comp` o refaz de
+// `x`, `w` e das parciais. Uma lane por 4 dimensões, como lá.
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint N_HC = 4u;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { float x[]; } xb;
-layout(set = 0, binding = 1) readonly buffer WBuf { float w[]; } wb;   // [n_hc][dim]
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 x[]; } xb;
+layout(set = 0, binding = 1) readonly buffer WBuf { vec4 w[]; } wb;   // [n_hc][dim]
 layout(set = 0, binding = 2) readonly buffer PBuf { float p[]; } pb;
 layout(set = 0, binding = 3) writeonly buffer XqBuf { int xq[]; } xqb;
 layout(set = 0, binding = 4) writeonly buffer XdBuf { float xd[]; } xdb;
@@ -19,37 +22,27 @@ layout(push_constant) uniform PC {
     float eps;
 } pc;
 
+const uint PS = 32u / N_HC;
+
 void main() {
     uint t = gl_WorkGroupID.y;
-    uint largo = pc.dim * pc.n_hc;
-    uint n_blk = largo / 32u;
-    uint b = gl_GlobalInvocationID.x;
-    if (b >= n_blk) { return; }
+    uint i4 = gl_GlobalInvocationID.x;
+    uint dim4 = pc.dim / 4u;
+    uint largo4 = dim4 * N_HC;
+    if (i4 >= largo4) { return; }
 
-    uint por_stream = pc.n_parciais / pc.n_hc;
-    uint s = b * 32u / pc.dim;
+    uint s = i4 / dim4;
     float total = 0.0;
-    for (uint k = 0u; k < por_stream; k++) {
-        total += pb.p[t * pc.n_parciais + s * por_stream + k];
+    [[unroll]] for (uint k = 0u; k < PS; k++) {
+        total += pb.p[t * pc.n_parciais + s * PS + k];
     }
-    float escala = inversesqrt(total / float(pc.dim) + pc.eps);
-
-    uint base = t * largo + b * 32u;
-    uint wbase = b * 32u;
-    float amax = 0.0;
-    for (uint k = 0u; k < 32u; k++) {
-        amax = max(amax, abs(xb.x[base + k] * wb.w[wbase + k]));
-    }
-    float d_x = amax * escala / 127.0;
-    float inv = amax > 0.0 ? 127.0 / amax : 0.0;
-    xdb.xd[t * n_blk + b] = d_x;
-    for (uint g = 0u; g < 8u; g++) {
-        int packed = 0;
-        for (uint j = 0u; j < 4u; j++) {
-            uint d = g * 4u + j;
-            int q = clamp(int(round(xb.x[base + d] * wb.w[wbase + d] * inv)), -127, 127);
-            packed |= (q & 0xff) << (8u * j);
-        }
-        xqb.xq[(t * n_blk + b) * 8u + g] = packed;
+    vec4 v = xb.x[t * largo4 + i4] * wb.w[i4];
+    vec4 a = abs(v);
+    float amax = subgroupClusteredMax(max(max(a.x, a.y), max(a.z, a.w)), 8u);
+    ivec4 q = ivec4(round(v * (amax > 0.0 ? 127.0 / amax : 0.0))) & 0xFF;
+    xqb.xq[t * largo4 + i4] = q.x | (q.y << 8) | (q.z << 16) | (q.w << 24);
+    if ((i4 & 7u) == 0u) {
+        xdb.xd[(t * largo4 + i4) >> 3u] =
+            amax / 127.0 * inversesqrt(total / float(pc.dim) + pc.eps);
     }
 }
