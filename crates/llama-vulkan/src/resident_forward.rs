@@ -579,8 +579,14 @@ pub(crate) struct IndexerBufs {
     pub chaves: Buf,
 }
 
-/// Vagas de blocos na VRAM para as camadas com o KV na RAM: o `CAP` dos shaders. 128 MiB.
-const QSA_VAGAS: usize = 16384;
+/// Teto de vagas de blocos na VRAM para as camadas com o KV na RAM: o `CAP` dos shaders, 512 MiB.
+/// O bloco que fica sem vaga é lido pelo PCIe uma vez por token que o escolheu.
+const QSA_VAGAS: usize = 65536;
+
+/// As vagas que um contexto de `ctx` posições pode usar.
+fn qsa_vagas(ctx: usize) -> usize {
+    ctx.div_ceil(QSA_POOL).min(QSA_VAGAS)
+}
 
 /// Blocos trazidos da RAM para a VRAM no passo — ver `qsa_uniao.comp`.
 pub(crate) struct UniaoBufs {
@@ -2488,7 +2494,7 @@ impl<'ctx> ResidentForward<'ctx> {
             // Ativações alocadas depois do KV: ~250 MiB fixos, as notas dos blocos e as vagas.
             let reserva = (250 << 20)
                 + (cfg.ctx / 8 * 4 * nblk) as u64
-                + (QSA_VAGAS * QSA_POOL * kv_dim * 4) as u64;
+                + (qsa_vagas(cfg.ctx) * QSA_POOL * kv_dim * 4) as u64;
             let mut na_ram = 0;
             for _ in 0..n_slots_kv {
                 // A atenção esparsa lê ~2 mil posições por token, qualquer que seja o contexto:
@@ -2711,11 +2717,12 @@ impl<'ctx> ResidentForward<'ctx> {
                         sel: nf(QSA_BLOCOS + 1)?,
                         uniao: if na_ram > 0 {
                             let blocos = config.ctx.div_ceil(QSA_POOL);
-                            let kv = QSA_VAGAS * QSA_POOL * kv_dim / 2;
+                            let vagas = qsa_vagas(config.ctx);
+                            let kv = vagas * QSA_POOL * kv_dim / 2;
                             Some(UniaoBufs {
                                 bits: nf1(blocos.div_ceil(32))?,
                                 vaga: nf1(blocos)?,
-                                lista: nf1(QSA_VAGAS + 1)?,
+                                lista: nf1(vagas + 1)?,
                                 k: nf1(kv)?,
                                 v: nf1(kv)?,
                             })
@@ -5813,7 +5820,7 @@ impl<'ctx> ResidentForward<'ctx> {
                                         [
                                             passo(PipeId::QsaMarcar, n_tok)?,
                                             passo(PipeId::QsaNumerar, 1)?,
-                                            passo(PipeId::QsaCopiar, QSA_VAGAS / 2)?,
+                                            passo(PipeId::QsaCopiar, qsa_vagas(c.ctx).div_ceil(2))?,
                                             atencao_lista(
                                                 PipeId::QsaAttnCache,
                                                 (&u.k, &u.v, &u.vaga),

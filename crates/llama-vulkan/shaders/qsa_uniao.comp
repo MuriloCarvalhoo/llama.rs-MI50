@@ -15,7 +15,7 @@ layout(constant_id = 0) const uint MODO = 0u;
 layout(local_size_x = 512) in;
 const uint NW = 8u;
 const uint TOP = 512u;
-const uint CAP = 16384u;
+const uint CAP = 65536u;
 // K (ou V) de um bloco: 4 posições × 512 dimensões em f16 (4 KiB) = 256 uvec4.
 const uint V4_BLOCO = 256u;
 

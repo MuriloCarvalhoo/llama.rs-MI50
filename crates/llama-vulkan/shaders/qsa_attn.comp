@@ -20,7 +20,7 @@ const uint TOP = 512u;
 // CACHE = 1: o KV desta camada está na RAM, e `qsa_uniao.comp` trouxe os blocos escolhidos
 // para as vagas de `kc`/`vc`; o que não ganhou vaga, e a cauda, vem direto da RAM.
 layout(constant_id = 0) const uint CACHE = 0u;
-const uint CAP = 16384u;
+const uint CAP = 65536u;
 layout(set = 0, binding = 5) readonly buffer KcBuf { uvec4 k4[]; } kc;
 layout(set = 0, binding = 6) readonly buffer VcBuf { uvec4 v4[]; } vc;
 layout(set = 0, binding = 7) readonly buffer VagaBuf { uint v[]; } vaga;
