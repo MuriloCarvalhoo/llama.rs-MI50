@@ -71,7 +71,11 @@ fn teacher_forcing_contra_o_llama_cpp() {
             Some(llama_model::PleTabela::abrir(std::path::Path::new(&modelo), &q.ple).unwrap());
     }
     let ctx = llama_vulkan::VulkanContext::new().unwrap();
-    let gpu = llama_vulkan::LayerSplitForward::new(&ctx, &cfg, &raw, &aux).unwrap();
+    // `TF_VERIFY=3`: três tokens da continuação por verify do MTP. `TF_VERIFY=1`: um token
+    // certo e dois errados, e o rollback dos errados. Os logits têm de ser os do decode.
+    let verify = std::env::var("TF_VERIFY").ok();
+    let gpu =
+        llama_vulkan::LayerSplitForward::new_com(&ctx, &cfg, &raw, &aux, verify.is_some()).unwrap();
 
     // `TF_PREFILL_ATE=k1,k2,...`: em vez do decode forçado, refaz o prefill de
     // `prompt + forcados[..k]` e grava só os logits do fim — separa o caminho de decode
@@ -112,6 +116,31 @@ fn teacher_forcing_contra_o_llama_cpp() {
     let (mut logits, mut pos) = prefill(&gpu, &prompt);
 
     let mut saida = String::new();
+    if let Some(modo) = verify {
+        saida.push_str(&top8(&logits));
+        saida.push('\n');
+        let mut resto = &forcados[..forcados.len() - 1];
+        while resto.len() >= llama_model::VERIFY_TOK {
+            let manter = if modo == "1" { 1 } else { 3 };
+            let bloco = if manter == 1 {
+                [resto[0], 1000, 2000]
+            } else {
+                [resto[0], resto[1], resto[2]]
+            };
+            let l = gpu.decode_verify(&bloco, pos).unwrap();
+            for v in l.chunks_exact(cfg.vocab).take(manter) {
+                saida.push_str(&top8(v));
+                saida.push('\n');
+            }
+            if manter < 3 {
+                gpu.rollback_verify(manter).unwrap();
+            }
+            pos += manter;
+            resto = &resto[manter..];
+        }
+        std::fs::write(var("TF_SAIDA"), saida).unwrap();
+        return;
+    }
     for &t in &forcados {
         saida.push_str(&top8(&logits));
         saida.push('\n');
