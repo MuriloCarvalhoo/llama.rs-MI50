@@ -20,7 +20,7 @@ numactl --interleave=all ./target/release/llama-server --models-preset models.in
 |---|---|
 | Hyper-connections: 4 streams, residual de 8192 | `hc_norm`, `hc_quant`, `hc_lo`, `hc_mix` |
 | n-gramas (PLE) na camada 1, hash na CPU | `llama-model/src/ple.rs`, `ple_gate`, `ple_conv` |
-| Atenção esparsa (QSA) acima de 2.051 posições: os 512 blocos de 4 de maior nota, mais a cauda | `qsa_pool`, `qsa_score`, `qsa_topk`, `qsa_attn` |
+| Atenção esparsa (QSA) acima de 2.051 posições: os 512 blocos de 4 de maior nota, mais a cauda | `qsa_pool`, `qsa_score`, `qsa_score_bloco`, `qsa_uniao`, `qsa_topk`, `qsa_attn` |
 | Experts em Q4_K e IQ4_XS | `moe_matvec`, `moe_agrupado` |
 
 As 30 camadas delta-net e as 10 de atenção seguem o caminho do Qwen3.5/3.8.
@@ -31,6 +31,24 @@ O KV custa 2 KB por token e camada: 20 GiB em 1M. Cada camada de atenção tem o
 não cabem na VRAM ficam na RAM, o que só é viável porque a QSA lê ~2 mil posições por token. No
 prefill, `qsa_uniao.comp` copia cada bloco escolhido da RAM para a VRAM uma vez por passo; sem isso
 o prefill de 64k caía de 1.272 para 357 tok/s.
+
+Servidor com `--ctx-size 1048576 --mtp`, prompt de código real:
+
+| Prompt | Prefill | Decode |
+|---|---|---|
+| 37 mil tokens | 1.252 tok/s (medido antes das duas otimizações abaixo) | 85 tok/s |
+| 150 mil | 1.182 | 92 |
+| 821 mil | 962 (14 min 13 s) | 69 a 82 |
+
+Uma senha escondida a 10% do prompt de 821 mil é achada, e a pergunta seguinte reaproveita o
+contexto e começa em 0,9 s. O mesmo prompt levava 43 min antes de duas mudanças:
+
+- **`qsa_score_bloco.comp` (43 → 35 min):** a nota lia a consulta da memória a cada bloco do contexto.
+  Agora cada lane da wave64 guarda uma consulta em registrador e a chave sai por SMEM uma vez para as
+  64: de ~62 para ~5 ms por camada e bloco de 256 com 780 mil posições.
+- **65.536 vagas em vez de 16.384 (35 → 14 min):** os blocos que não ganham vaga são lidos pelo PCIe
+  uma vez por token. A união passa de 20 mil blocos a partir de ~360 mil posições. Um perfil com
+  KV sintético escondia esse custo: medir sempre com texto real.
 
 ## MTP com cada GPU numa janela
 
