@@ -1,6 +1,6 @@
 //! O laço de geração: prompt renderizado, prefill com reuso, amostragem, parada.
 
-use llama_chat::{Opcoes, render};
+use llama_chat::{Formato, Opcoes, render};
 use llama_model::{GpuResidentDecode, ModelError, Sessao, VERIFY_TOK};
 use llama_sampling::Sampler;
 use llama_tokenizer::Tokenizer;
@@ -69,6 +69,7 @@ pub struct Motor<'a> {
     ctx: usize,
     /// Tokens que encerram o turno: `<|im_end|>` e `<|endoftext|>`.
     fim: Vec<u32>,
+    formato: Formato,
 }
 
 impl<'a> Motor<'a> {
@@ -92,7 +93,14 @@ impl<'a> Motor<'a> {
             sessao: Sessao::nova(gpu),
             ctx,
             fim,
+            formato: Formato::default(),
         }
+    }
+
+    /// O template de chat do modelo servido.
+    pub fn com_formato(mut self, formato: Formato) -> Motor<'a> {
+        self.formato = formato;
+        self
     }
 
     /// Gera a resposta do pedido, chamando `emitir` a cada evento (para o streaming).
@@ -118,6 +126,7 @@ impl<'a> Motor<'a> {
         let prompt = render(
             &pedido.mensagens,
             &Opcoes {
+                formato: self.formato,
                 ferramentas: pedido.ferramentas.clone(),
                 add_generation_prompt: true,
                 enable_thinking: pedido.pensar,

@@ -194,6 +194,7 @@ pub fn tokens_do_prompt(p: &Pedido, tok: &Tokenizer) -> usize {
     let prompt = llama_chat::render(
         &p.mensagens,
         &llama_chat::Opcoes {
+            formato: llama_chat::Formato::Qwen38,
             ferramentas: p.ferramentas.clone(),
             add_generation_prompt: true,
             enable_thinking: p.pensar,

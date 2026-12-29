@@ -191,6 +191,11 @@ fn servir(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         return Err("nenhuma GPU AMD encontrada".into());
     }
 
+    let formato = if cfg.qwen4.is_some() {
+        llama_chat::Formato::Qwen4
+    } else {
+        llama_chat::Formato::Qwen38
+    };
     let mtp = args.mtp && raw.mtp.is_some();
     if args.mtp && !mtp {
         eprintln!("[mtp] o modelo não traz bloco nextn — seguindo sem MTP");
@@ -208,7 +213,7 @@ fn servir(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         laco(
             &bind,
             &nome,
-            Motor::novo(&tokenizer, &backend, cfg.ctx, cfg.eos_id),
+            Motor::novo(&tokenizer, &backend, cfg.ctx, cfg.eos_id).com_formato(formato),
             prazos,
         )
     } else {
@@ -218,7 +223,7 @@ fn servir(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         laco(
             &bind,
             &nome,
-            Motor::novo(&tokenizer, &backend, cfg.ctx, cfg.eos_id),
+            Motor::novo(&tokenizer, &backend, cfg.ctx, cfg.eos_id).com_formato(formato),
             prazos,
         )
     }

@@ -9,10 +9,11 @@ reimplementação bate, caso a caso, com o que o modelo viu no treino.
 Reproduz o ambiente do `transformers.apply_chat_template`: trim_blocks e
 lstrip_blocks ligados, `tojson` sem escape HTML e com ensure_ascii desligado.
 
-Uso: python3 scripts/gen-chat-refs.py [caminho-do-gguf]
+Uso: python3 scripts/gen-chat-refs.py [caminho-do-gguf [saida.json]]
 """
 
 import json
+import re
 import struct
 import sys
 from pathlib import Path
@@ -68,6 +69,9 @@ def ambiente(template):
         raise jinja2.exceptions.TemplateError(msg)
 
     env.globals["raise_exception"] = raise_exception
+    # `generation` é uma marca do transformers para máscara de treino; não muda o texto.
+    template = re.sub(r"\{%-\s*generation\s*-%\}", "{%- if true -%}", template)
+    template = re.sub(r"\{%-\s*endgeneration\s*-%\}", "{%- endif -%}", template)
     return env.from_string(template)
 
 
@@ -202,6 +206,24 @@ CASOS = [
         "add_generation_prompt": True,
     },
     {
+        "nome": "respostas_fora_de_ordem",
+        "messages": [
+            {"role": "user", "content": "Leia os dois"},
+            {
+                "role": "assistant",
+                "content": " vou ler ",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": {"path": "a.rs"}}},
+                    {"id": "c2", "type": "function", "function": {"name": "read", "arguments": {"path": "b.rs"}}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "c2", "content": "  conteudo de b\n"},
+            {"role": "tool", "tool_call_id": "c1", "content": "conteudo de a"},
+        ],
+        "tools": [LER_ARQUIVO],
+        "add_generation_prompt": True,
+    },
+    {
         "nome": "sem_generation_prompt",
         "messages": [{"role": "user", "content": "Oi"}],
         "add_generation_prompt": False,
@@ -214,15 +236,19 @@ def main():
     meta = ler_metadados(caminho)
     tmpl = ambiente(meta["tokenizer.chat_template"])
 
+    saida = Path(sys.argv[2]) if len(sys.argv) > 2 else SAIDA
     casos = []
     for caso in CASOS:
         kwargs = {k: v for k, v in caso.items() if k != "nome"}
         kwargs.setdefault("tools", None)
-        casos.append({**caso, "esperado": tmpl.render(**kwargs)})
+        try:
+            casos.append({**caso, "esperado": tmpl.render(**kwargs)})
+        except jinja2.exceptions.TemplateError as e:
+            print(f"{caso['nome']}: o template recusa ({e})")
 
-    SAIDA.parent.mkdir(exist_ok=True)
-    SAIDA.write_text(json.dumps({"modelo": caminho.name, "casos": casos}, ensure_ascii=False, indent=2))
-    print(f"{len(casos)} casos → {SAIDA}")
+    saida.parent.mkdir(exist_ok=True)
+    saida.write_text(json.dumps({"modelo": caminho.name, "casos": casos}, ensure_ascii=False, indent=2))
+    print(f"{len(casos)} casos → {saida}")
 
 
 if __name__ == "__main__":

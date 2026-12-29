@@ -16,12 +16,23 @@ pub enum Papel {
     Tool,
 }
 
-/// Quanto o modelo deve pensar. Vira um parágrafo de instrução no bloco system —
-/// `Medium` é o único que não injeta nada.
+/// O template de qual família montar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Formato {
+    /// Qwen3.5 e 3.8.
+    #[default]
+    Qwen38,
+    Qwen4,
+}
+
+/// Quanto o modelo deve pensar. No Qwen3.8 vira um parágrafo de instrução no bloco system
+/// (`High` é o mesmo que `Xhigh`, e `Medium` não injeta nada); no Qwen4, uma frase com o nome
+/// do nível, e `Medium`, que não existe lá, vale como `High`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Esforco {
-    #[default]
     Xhigh,
+    #[default]
+    High,
     Medium,
     Low,
 }
@@ -29,6 +40,8 @@ pub enum Esforco {
 /// Uma chamada de ferramenta no histórico. `argumentos` é sempre um objeto JSON.
 #[derive(Debug, Clone)]
 pub struct Ferramenta {
+    /// `id` da chamada no protocolo da OpenAI.
+    pub id: Option<String>,
     pub nome: String,
     pub argumentos: Value,
 }
@@ -40,11 +53,14 @@ pub struct Mensagem {
     /// Raciocínio de uma mensagem de assistant (`reasoning_content`), sem as tags.
     pub reasoning: String,
     pub chamadas: Vec<Ferramenta>,
+    /// Numa mensagem de tool, o `id` da chamada que ela responde (`tool_call_id`).
+    pub responde: Option<String>,
 }
 
-/// Opções do render. O padrão é o do template: thinking ligado em esforço `xhigh`.
+/// Opções do render. O padrão é o do template: thinking ligado em esforço alto.
 #[derive(Debug, Clone)]
 pub struct Opcoes {
+    pub formato: Formato,
     /// Schemas das ferramentas, no formato OpenAI (`{"type":"function","function":{...}}`).
     pub ferramentas: Vec<Value>,
     pub add_generation_prompt: bool,
@@ -55,6 +71,7 @@ pub struct Opcoes {
 impl Default for Opcoes {
     fn default() -> Self {
         Self {
+            formato: Formato::default(),
             ferramentas: Vec::new(),
             add_generation_prompt: true,
             enable_thinking: true,
@@ -128,7 +145,11 @@ impl Mensagem {
             if !argumentos.is_object() {
                 return Err(ChatError::ArgumentosInvalidos(nome));
             }
-            chamadas.push(Ferramenta { nome, argumentos });
+            chamadas.push(Ferramenta {
+                id: texto(tc.get("id")),
+                nome,
+                argumentos,
+            });
         }
 
         Ok(Mensagem {
@@ -136,8 +157,13 @@ impl Mensagem {
             conteudo,
             reasoning,
             chamadas,
+            responde: texto(v.get("tool_call_id")),
         })
     }
+}
+
+fn texto(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::to_owned)
 }
 
 /// `content` é string ou lista de partes; só o texto interessa (não há visão aqui).
@@ -159,6 +185,10 @@ pub fn render(mensagens: &[Mensagem], op: &Opcoes) -> Result<String, ChatError> 
         return Err(ChatError::SemMensagens);
     }
 
+    if op.formato == Formato::Qwen4 {
+        return Ok(crate::qwen4::render(mensagens, op));
+    }
+
     // System/developer consecutivos a partir do índice 0 viram um bloco só.
     let num_sys = mensagens
         .iter()
@@ -174,7 +204,7 @@ pub fn render(mensagens: &[Mensagem], op: &Opcoes) -> Result<String, ChatError> 
 
     let instrucao = match (op.enable_thinking, op.esforco) {
         (false, _) | (true, Esforco::Medium) => "",
-        (true, Esforco::Xhigh) => INSTRUCAO_XHIGH,
+        (true, Esforco::Xhigh | Esforco::High) => INSTRUCAO_XHIGH,
         (true, Esforco::Low) => INSTRUCAO_LOW,
     };
 
@@ -235,20 +265,7 @@ pub fn render(mensagens: &[Mensagem], op: &Opcoes) -> Result<String, ChatError> 
                     } else {
                         out.push('\n');
                     }
-                    out.push_str("<tool_call>\n<function=");
-                    out.push_str(&c.nome);
-                    out.push_str(">\n");
-                    for (chave, valor) in c.argumentos.as_object().into_iter().flatten() {
-                        out.push_str("<parameter=");
-                        out.push_str(chave);
-                        out.push_str(">\n");
-                        match valor {
-                            Value::String(s) => out.push_str(s),
-                            outro => out.push_str(&para_json_estilo_python(outro)),
-                        }
-                        out.push_str("\n</parameter>\n");
-                    }
-                    out.push_str("</function>\n</tool_call>");
+                    escrever_chamada(&mut out, c);
                 }
                 out.push_str("<|im_end|>\n");
             }
@@ -280,6 +297,24 @@ pub fn render(mensagens: &[Mensagem], op: &Opcoes) -> Result<String, ChatError> 
     Ok(out)
 }
 
+/// Uma chamada de ferramenta em XML — igual nos dois formatos.
+pub(crate) fn escrever_chamada(out: &mut String, c: &Ferramenta) {
+    out.push_str("<tool_call>\n<function=");
+    out.push_str(&c.nome);
+    out.push_str(">\n");
+    for (chave, valor) in c.argumentos.as_object().into_iter().flatten() {
+        out.push_str("<parameter=");
+        out.push_str(chave);
+        out.push_str(">\n");
+        match valor {
+            Value::String(s) => out.push_str(s),
+            outro => out.push_str(&para_json_estilo_python(outro)),
+        }
+        out.push_str("\n</parameter>\n");
+    }
+    out.push_str("</function>\n</tool_call>");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +325,7 @@ mod tests {
             conteudo: conteudo.to_owned(),
             reasoning: String::new(),
             chamadas: Vec::new(),
+            responde: None,
         }
     }
 

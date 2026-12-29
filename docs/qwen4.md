@@ -14,6 +14,25 @@ numactl --interleave=all ./target/release/llama-server --models-preset models.in
   cada token: no HD mecânico o llama.cpp caía a 9 tok/s, então deixe as duas no NVMe.
 - `--mtp` usa a cabeça que vem no próprio arquivo. O drafter DFlash2 separado não é usado.
 
+## No opencode
+
+O Qwen4 usa um formato de conversa diferente do Qwen3.8 (`llama-chat/src/qwen4.rs`, conferido byte a
+byte contra o template do GGUF em `refs/chat_qwen4.json`). O servidor escolhe pelo modelo carregado.
+
+Nesta máquina ele roda como serviço, na porta 8085, com binário e presets fora do repositório:
+
+```bash
+systemctl --user start llama-rs-qwen4     # stop devolve a VRAM; não sobe sozinho no boot
+opencode -m llamars-qwen4/qwen4-35b-a3b   # ou qwen4-35b-a3b-1m
+```
+
+- Presets: `~/.config/llama-rs/models.ini`. Binário: `~/.local/share/llama-rs/llama-server`; depois
+  de recompilar, copie de novo e reinicie o serviço.
+- Medido em 2026-12-29 numa tarefa de ler, corrigir e testar um arquivo: o opencode abre com 42 mil
+  tokens de instruções e ferramentas, 33 s na primeira mensagem; as seguintes começam em 0,2 a 0,6 s
+  e geram a 86–136 tok/s.
+- `opencode run` num script espera a entrada padrão: use `</dev/null`.
+
 ## O que a arquitetura tem de próprio
 
 | Parte | Onde |

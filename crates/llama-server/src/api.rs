@@ -156,7 +156,8 @@ pub fn parse_pedido(corpo: &[u8]) -> Result<Pedido, ApiError> {
         esforco: match v.get("reasoning_effort").and_then(Value::as_str) {
             Some("low") => Esforco::Low,
             Some("medium") => Esforco::Medium,
-            _ => Esforco::Xhigh,
+            Some("xhigh") => Esforco::Xhigh,
+            _ => Esforco::High,
         },
         // `enable_thinking` não é da API da OpenAI, mas é como o llama.cpp e o vLLM
         // expõem o switch do template; o padrão do modelo é pensar.

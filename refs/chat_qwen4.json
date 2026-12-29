@@ -1,0 +1,401 @@
+{
+  "modelo": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "casos": [
+    {
+      "nome": "system_e_user",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Você é um assistente."
+        },
+        {
+          "role": "user",
+          "content": "Oi"
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nVocê é um assistente.<|im_end|>\n<|im_start|>user\nOi<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "sem_system",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Oi"
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nOi<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "dois_systems_iniciais",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Regra 1"
+        },
+        {
+          "role": "system",
+          "content": "Regra 2"
+        },
+        {
+          "role": "user",
+          "content": "Oi"
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nRegra 1<|im_end|>\n<|im_start|>system\nRegra 2<|im_end|>\n<|im_start|>user\nOi<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "com_tools",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Você é um agente de código."
+        },
+        {
+          "role": "user",
+          "content": "Leia o main.rs"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Lê um arquivo do disco",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "caminho"
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Lê um arquivo do disco\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"caminho\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nVocê é um agente de código.<|im_end|>\n<|im_start|>user\nLeia o main.rs<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "tools_sem_system",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Leia o main.rs"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Lê um arquivo do disco",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "caminho"
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Lê um arquivo do disco\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"caminho\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLeia o main.rs<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "multi_turno_com_reasoning",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Quanto é 2+2?"
+        },
+        {
+          "role": "assistant",
+          "content": "4",
+          "reasoning_content": "somando dois e dois"
+        },
+        {
+          "role": "user",
+          "content": "E 3+3?"
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nQuanto é 2+2?<|im_end|>\n<|im_start|>assistant\n<think>somando dois e dois</think>4<|im_end|>\n<|im_start|>user\nE 3+3?<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "tool_call_e_resposta",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Leia o main.rs"
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "preciso ler o arquivo",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": {
+                  "path": "src/main.rs",
+                  "limit": 10
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "fn main() {}"
+        },
+        {
+          "role": "user",
+          "content": "Resuma"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Lê um arquivo do disco",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "caminho"
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Lê um arquivo do disco\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"caminho\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLeia o main.rs<|im_end|>\n<|im_start|>assistant\n<think>preciso ler o arquivo</think><tool_call>\n<function=read>\n<parameter=path>\nsrc/main.rs\n</parameter>\n<parameter=limit>\n10\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nfn main() {}\n<|im_end|>\n<|im_start|>user\nResuma<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "duas_tool_calls_e_duas_respostas",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Leia os dois arquivos"
+        },
+        {
+          "role": "assistant",
+          "content": "vou ler os dois",
+          "tool_calls": [
+            {
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": {
+                  "path": "a.rs"
+                }
+              }
+            },
+            {
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": {
+                  "path": "b.rs"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "conteudo de a"
+        },
+        {
+          "role": "tool",
+          "content": "conteudo de b"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Lê um arquivo do disco",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "caminho"
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Lê um arquivo do disco\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"caminho\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLeia os dois arquivos<|im_end|>\n<|im_start|>assistant\n<think></think>vou ler os dois<tool_call>\n<function=read>\n<parameter=path>\na.rs\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nconteudo de a\n<|im_end|>\n<|im_start|>tool\nconteudo de b\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "thinking_desligado",
+      "messages": [
+        {
+          "role": "system",
+          "content": "Seja breve."
+        },
+        {
+          "role": "user",
+          "content": "Oi"
+        }
+      ],
+      "add_generation_prompt": true,
+      "enable_thinking": false,
+      "esperado": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nSeja breve.<|im_end|>\n<|im_start|>user\nOi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    },
+    {
+      "nome": "reasoning_effort_low",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Oi"
+        }
+      ],
+      "add_generation_prompt": true,
+      "reasoning_effort": "low",
+      "esperado": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nOi<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "conteudo_em_partes",
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "parte 1"
+            },
+            {
+              "type": "text",
+              "text": "parte 2"
+            }
+          ]
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nparte 1parte 2<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "respostas_fora_de_ordem",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Leia os dois"
+        },
+        {
+          "role": "assistant",
+          "content": " vou ler ",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": {
+                  "path": "a.rs"
+                }
+              }
+            },
+            {
+              "id": "c2",
+              "type": "function",
+              "function": {
+                "name": "read",
+                "arguments": {
+                  "path": "b.rs"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c2",
+          "content": "  conteudo de b\n"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "conteudo de a"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read",
+            "description": "Lê um arquivo do disco",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "caminho"
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            }
+          }
+        }
+      ],
+      "add_generation_prompt": true,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read\", \"description\": \"Lê um arquivo do disco\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"caminho\"}, \"limit\": {\"type\": \"integer\"}}, \"required\": [\"path\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nLeia os dois<|im_end|>\n<|im_start|>assistant\n<think></think>vou ler<tool_call>\n<function=read>\n<parameter=path>\na.rs\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=read>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nconteudo de a\n<|im_end|>\n<|im_start|>tool\n  conteudo de b\n\n<|im_end|>\n<|im_start|>assistant\n<think>"
+    },
+    {
+      "nome": "sem_generation_prompt",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Oi"
+        }
+      ],
+      "add_generation_prompt": false,
+      "esperado": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nOi<|im_end|>\n"
+    }
+  ]
+}
