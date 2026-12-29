@@ -54,6 +54,7 @@ Variáveis de ambiente do llama-rs:
                           a do display perde ~7x de banda por spill para GTT)
   LLAMA_RS_SPLIT=N        fixa a fronteira do layer-split na camada N, em vez de
                           derivá-la da VRAM livre (que varia entre execuções)
+  LLAMA_RS_P2P=0          passa a stream entre as GPUs pela RAM, sem DMA direto
   LLAMA_RS_PROFILE=1      liga a coleta de timestamps de GPU (necessária ao --trace)
   LLAMA_RS_TRACE_TOKENS=N quantos tokens entram no --trace       (padrão: 8)
   LLAMA_RS_MATVEC_GEOM=wg,linhas  geometria do matvec; wg múltiplo de 64 em

@@ -299,7 +299,16 @@ pub struct VulkanDevice {
     pub(crate) cmd_pool: vk::CommandPool,
     #[allow(dead_code)] // usado em tasks futuras (pipeline creation)
     pub(crate) queue_family: u32,
+    /// `Some` se o device tem as extensões de dma-buf que o P2P usa (ver `p2p.rs`).
+    pub(crate) memoria_externa: Option<crate::ffi::MemoriaExterna>,
 }
+
+/// Extensões da passagem direta entre GPUs; ligadas só se o device tiver as três.
+const EXTENSOES_P2P: [&std::ffi::CStr; 3] = [
+    c"VK_KHR_external_memory_fd",
+    c"VK_EXT_external_memory_dma_buf",
+    c"VK_EXT_queue_family_foreign",
+];
 
 impl VulkanDevice {
     /// Retorna referencia ao device logico.
@@ -315,12 +324,23 @@ impl VulkanDevice {
             p_queue_priorities: queue_priority.as_ptr(),
             ..Default::default()
         };
+        let tem_p2p = ctx
+            .instance
+            .enumerate_device_extension_properties(phys.handle)
+            .is_ok_and(|exts| {
+                EXTENSOES_P2P
+                    .iter()
+                    .all(|&n| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(n)))
+            });
+        let extensoes = EXTENSOES_P2P.map(std::ffi::CStr::as_ptr);
         let create_info = vk::DeviceCreateInfo {
             queue_create_info_count: 1,
             p_queue_create_infos: &queue_info,
+            enabled_extension_count: if tem_p2p { extensoes.len() as u32 } else { 0 },
+            pp_enabled_extension_names: extensoes.as_ptr(),
             ..Default::default()
         };
-        // `create_info` e `queue_info` vivem na mesma stack frame até a chamada retornar.
+        // `create_info`, `extensoes` e `queue_info` vivem na mesma stack frame até a chamada retornar.
         let device = ctx.instance.create_device(phys.handle, &create_info)?;
         // queue_family e index 0 foram verificados durante a enumeração dos physical devices.
         let queue = device.get_device_queue(phys.queue_family, 0);
@@ -339,11 +359,14 @@ impl VulkanDevice {
                 return Err(e);
             }
         };
+        let memoria_externa =
+            tem_p2p.then(|| crate::ffi::MemoriaExterna::nova(&ctx.instance, &device));
         Ok(Self {
             device,
             queue,
             cmd_pool,
             queue_family: phys.queue_family,
+            memoria_externa,
         })
     }
 }

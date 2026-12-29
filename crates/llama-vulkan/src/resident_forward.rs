@@ -447,7 +447,7 @@ impl Buf {
         }
     }
 
-    fn destroy(&self, d: &crate::ffi::Device) {
+    pub(crate) fn destroy(&self, d: &crate::ffi::Device) {
         // handles criados por nós; chamado no Drop, sem uso concorrente.
         d.destroy_buffer(self.buffer, None);
         d.free_memory(self.mem, None);
@@ -1283,6 +1283,13 @@ pub struct ResidentForward<'ctx> {
     em_voo: std::cell::Cell<bool>,
     /// Quando o passo em voo foi submetido — só para o perfil de host.
     t_submit: std::cell::Cell<Option<std::time::Instant>>,
+    /// Stream residual recebida direto da GPU anterior, na VRAM **desta** (ver `p2p.rs`).
+    /// Tem dois slots de um bloco: no pipeline do prefill a GPU anterior escreve o bloco
+    /// k+1 enquanto esta ainda pode estar lendo o k.
+    p2p_entrada: Option<Buf>,
+    /// O `p2p_entrada` da próxima GPU, importado: a saída deste shard vai para ele.
+    p2p_saida: Option<Buf>,
+    p2p_slot: std::cell::Cell<usize>,
 }
 
 impl<'ctx> ResidentForward<'ctx> {
@@ -1708,6 +1715,9 @@ impl<'ctx> ResidentForward<'ctx> {
             pstate: None,
             em_voo: std::cell::Cell::new(false),
             t_submit: std::cell::Cell::new(None),
+            p2p_entrada: None,
+            p2p_saida: None,
+            p2p_slot: std::cell::Cell::new(0),
         })
     }
 
@@ -3810,29 +3820,44 @@ impl<'ctx> ResidentForward<'ctx> {
                     // Fonte: a linha de cada token do bloco (primeiro shard) ou a stream
                     // residual que veio da GPU anterior. Vai para `embd_stage` e daí para b_x.
                     let bytes = (c.n_embd * n_tok * 4) as vk::DeviceSize;
-                    // Dequantiza só as linhas deste passo: uma no decode, `n_tok` no
-                    // bloco de prefill. A tabela inteira em f32 custaria 5,1 GB de RAM.
-                    let linhas: Option<Vec<f32>> = match (x_in, st.token_embd.as_ref()) {
-                        (None, Some(te)) => te.linhas(tokens).ok(),
-                        _ => None,
-                    };
-                    if let Some(src) = x_in.or(linhas.as_deref()) {
-                        // embd_stage é host-visible/coherent com `bytes`; a cópia respeita
-                        // n_embd floats.
-                        if let Ok(mut mapa) =
-                            d.map_memory(st.embd_stage.mem, 0, bytes, vk::MemoryMapFlags::empty())
-                        {
-                            mapa.escrever(&src[..c.n_embd * n_tok]);
-                            d.unmap_memory(st.embd_stage.mem);
+                    if let (Some(entrada), None) = (&self.p2p_entrada, x_in) {
+                        let off = self.offset_p2p(entrada);
+                        crate::p2p::gravar_recebimento(
+                            &self.dev,
+                            cmd,
+                            entrada,
+                            st.b_x.buffer,
+                            off,
+                            bytes,
+                        );
+                    } else {
+                        // Dequantiza só as linhas deste passo: uma no decode, `n_tok` no
+                        // bloco de prefill. A tabela inteira em f32 custaria 5,1 GB de RAM.
+                        let linhas: Option<Vec<f32>> = match (x_in, st.token_embd.as_ref()) {
+                            (None, Some(te)) => te.linhas(tokens).ok(),
+                            _ => None,
+                        };
+                        if let Some(src) = x_in.or(linhas.as_deref()) {
+                            // embd_stage é host-visible/coherent com `bytes`; a cópia respeita
+                            // n_embd floats.
+                            if let Ok(mut mapa) = d.map_memory(
+                                st.embd_stage.mem,
+                                0,
+                                bytes,
+                                vk::MemoryMapFlags::empty(),
+                            ) {
+                                mapa.escrever(&src[..c.n_embd * n_tok]);
+                                d.unmap_memory(st.embd_stage.mem);
+                            }
                         }
+                        let region = vk::BufferCopy {
+                            src_offset: 0,
+                            dst_offset: 0,
+                            size: bytes,
+                        };
+                        // cmd em gravação; buffers vivos; offsets dentro do tamanho.
+                        d.cmd_copy_buffer(cmd, st.embd_stage.buffer, st.b_x.buffer, &[region]);
                     }
-                    let region = vk::BufferCopy {
-                        src_offset: 0,
-                        dst_offset: 0,
-                        size: bytes,
-                    };
-                    // cmd em gravação; buffers vivos; offsets dentro do tamanho.
-                    d.cmd_copy_buffer(cmd, st.embd_stage.buffer, st.b_x.buffer, &[region]);
                 }
                 PlannedOp::Copia { src, dst, bytes } => {
                     let region = vk::BufferCopy {
@@ -3900,6 +3925,13 @@ impl<'ctx> ResidentForward<'ctx> {
 
         // Fecha o último grupo de ops antes de ler o que ele escreveu.
         self.full_barrier(cmd);
+
+        if let Some(saida) = &self.p2p_saida {
+            let bytes = (c.n_embd * n_tok * 4) as vk::DeviceSize;
+            let off = self.offset_p2p(saida);
+            crate::p2p::gravar_envio(&self.dev, cmd, st.b_x.buffer, saida, off, bytes);
+            return Ok(cmd);
+        }
 
         // Saída deste shard para o staging host-visible, no mesmo command buffer. O último
         // shard entrega logits; os demais entregam a stream residual, que segue para a
@@ -6111,6 +6143,41 @@ impl<'ctx> ResidentForward<'ctx> {
         }
     }
 
+    /// Liga a passagem direta da saída deste shard para a entrada de `prox`, pela VRAM.
+    pub(crate) fn ligar_p2p(&mut self, prox: &mut Self) -> Result<(), MatmulError> {
+        let bytes = prox
+            .state
+            .as_ref()
+            .map(|st| st.embd_stage.size * 2)
+            .ok_or(MatmulError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED))?;
+        let (entrada, fd) = crate::p2p::exportar(self.ctx, prox.phys(), &prox.dev, bytes)?;
+        match crate::p2p::importar(&self.dev, fd, bytes) {
+            Ok(saida) => {
+                self.p2p_saida = Some(saida);
+                prox.p2p_entrada = Some(entrada);
+                Ok(())
+            }
+            Err(e) => {
+                entrada.destroy(&prox.dev.device);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// A saída deste shard vai direto para a VRAM da próxima GPU?
+    pub(crate) fn envia_por_p2p(&self) -> bool {
+        self.p2p_saida.is_some()
+    }
+
+    /// Slot do buffer P2P usado pelos próximos passos; os dois shards têm de combinar.
+    pub(crate) fn usar_slot_p2p(&self, slot: usize) {
+        self.p2p_slot.set(slot);
+    }
+
+    fn offset_p2p(&self, b: &Buf) -> vk::DeviceSize {
+        b.size / 2 * self.p2p_slot.get() as vk::DeviceSize
+    }
+
     /// Espera o fence do token **sondando**, sem dormir.
     ///
     /// Um `wait_for_fences` bloqueante entrega a thread ao escalonador do SO, que reduz o
@@ -6228,7 +6295,9 @@ impl<'ctx> ResidentForward<'ctx> {
             self.collect_prof(st, modo)?;
         }
 
-        let len = if st.cfg.shard.is_last() {
+        let len = if self.p2p_saida.is_some() {
+            0 // já está na VRAM da próxima GPU
+        } else if st.cfg.shard.is_last() {
             if modo == Modo::Verify {
                 st.cfg.vocab * VERIFY_TOK
             } else {
@@ -6328,6 +6397,9 @@ impl Drop for ResidentForward<'_> {
         let d = &self.dev.device;
         // GPU ociosa antes de liberar.
         let _ = d.device_wait_idle();
+        for b in [&self.p2p_entrada, &self.p2p_saida].into_iter().flatten() {
+            b.destroy(d);
+        }
         if let Some(st) = self.state.take() {
             // mapeada uma vez na construção e nunca desmapeada até aqui.
             d.unmap_memory(st.logits_host.mem);

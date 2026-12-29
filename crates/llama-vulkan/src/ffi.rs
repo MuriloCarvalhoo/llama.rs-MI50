@@ -14,7 +14,7 @@
 use ash::prelude::VkResult;
 use ash::vk;
 use std::fs::File;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::NonNull;
 
 /// Carrega a biblioteca Vulkan do sistema.
@@ -49,6 +49,39 @@ impl Instance {
         // SAFETY: `physical_device` veio de `enumerate_physical_devices` desta instância;
         // `create_info` e as queue-infos apontadas vivem na pilha do chamador.
         unsafe { self.0.create_device(physical_device, create_info, None) }.map(Device)
+    }
+}
+
+/// `VK_KHR_external_memory_fd` de um device: exporta e consulta dma-bufs (ver `p2p.rs`).
+pub(crate) struct MemoriaExterna(ash::khr::external_memory_fd::Device);
+
+impl MemoriaExterna {
+    /// Só para device criado com a extensão ligada.
+    pub(crate) fn nova(instance: &Instance, device: &Device) -> Self {
+        Self(ash::khr::external_memory_fd::Device::new(
+            &instance.0,
+            &device.0,
+        ))
+    }
+
+    pub(crate) fn get_memory_fd(&self, info: &vk::MemoryGetFdInfoKHR<'_>) -> VkResult<OwnedFd> {
+        // SAFETY: a memória de `info` é deste device e foi alocada como exportável; o
+        // descritor devolvido é novo e de quem chama, então o `OwnedFd` é o único dono.
+        unsafe {
+            self.0
+                .get_memory_fd(info)
+                .map(|fd| OwnedFd::from_raw_fd(fd))
+        }
+    }
+
+    pub(crate) fn get_memory_fd_properties(
+        &self,
+        tipo: vk::ExternalMemoryHandleTypeFlags,
+        fd: &OwnedFd,
+        out: &mut vk::MemoryFdPropertiesKHR<'_>,
+    ) -> VkResult<()> {
+        // SAFETY: `fd` está aberto durante a chamada, que não fica com ele.
+        unsafe { self.0.get_memory_fd_properties(tipo, fd.as_raw_fd(), out) }
     }
 }
 

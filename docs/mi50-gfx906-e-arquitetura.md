@@ -31,7 +31,8 @@ memória no hardware.
 | AMD MI50 / Radeon Pro VII | GCN 5.1, gfx906 | 16 GB HBM2 | Vulkan 1.1+ |
 | AMD MI60 | GCN 5.1, gfx906 | 32 GB HBM2 | Vulkan 1.1+ |
 
-Wavefront wave64, PCIe, **sem P2P/NVLink/Infinity Fabric entre placas**. O backend enumera só
+Wavefront wave64, PCIe, **sem Infinity Fabric entre placas** (P2P só pelo PCIe, ver
+[`hardware.md`](hardware.md)). O backend enumera só
 devices AMD (vendor ID): é escopo, não limitação do Vulkan.
 
 Medido nas duas placas desta máquina (`scripts/teto-mi50.sh`, 2026-09-25), contra o nominal:

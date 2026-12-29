@@ -34,8 +34,8 @@ hardware específico, dá para fechar boa parte dessa distância, e em alguns ca
 Duas premissas iniciais do projeto não sobreviveram à medição, e ficam registradas para não serem
 refeitas — ver [`docs/estrategia-inferencia-mi50.md`](docs/estrategia-inferencia-mi50.md):
 
-- **Tensor-parallel / row-split não compensa neste hardware.** Sem P2P de VRAM entre as duas
-  placas, a sincronização por camada custa mais do que a banda que economizaria. O que funciona é
+- **Tensor-parallel / row-split não compensa neste hardware.** A sincronização por
+  camada custa mais do que a banda que economizaria (medido passando pela RAM, antes do P2P). O que funciona é
   **layer-split** — não por velocidade, por capacidade: é o que permite rodar modelos que não cabem
   numa GPU só.
 - **Decode batch-1 é limitado por banda de memória**, inclusive nos K-quants — não por ALU, como a

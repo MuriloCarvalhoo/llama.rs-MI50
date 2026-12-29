@@ -146,7 +146,34 @@ impl<'ctx> LayerSplitForward<'ctx> {
             }
             Ok::<_, MatmulError>(out)
         })?;
+        let mut shards = shards;
+        if crate::p2p::pedido()
+            && let [a, b] = shards.as_mut_slice()
+            && let Err(e) = a.ligar_p2p(b)
+        {
+            eprintln!("[gpu] sem P2P entre as GPUs ({e}); a stream residual passa pela RAM");
+        }
         Ok(Self { shards })
+    }
+
+    /// O que o shard seguinte recebe por parâmetro: nada, se a saída já foi por P2P.
+    fn repassar(shard: &ResidentForward<'_>, saida: Vec<f32>) -> Option<Vec<f32>> {
+        (!shard.envia_por_p2p()).then_some(saida)
+    }
+
+    /// A saída do último shard são os logits; as dos demais, a stream para o seguinte.
+    fn em_serie(
+        &self,
+        mut passo: impl FnMut(&ResidentForward<'_>, Option<&[f32]>) -> Result<Vec<f32>, MatmulError>,
+    ) -> Result<Vec<f32>, llama_model::ModelError> {
+        let mut carry: Option<Vec<f32>> = None;
+        for shard in &self.shards {
+            shard.usar_slot_p2p(0);
+            let out = passo(shard, carry.as_deref())
+                .map_err(|e| llama_model::ModelError::Gpu(e.to_string()))?;
+            carry = Self::repassar(shard, out);
+        }
+        carry.ok_or_else(|| llama_model::ModelError::Gpu("nenhum shard".into()))
     }
 
     /// Fronteiras `[first, end)` por device, proporcionais a `free`.
@@ -250,14 +277,7 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
         tokens: &[u32],
         pos0: usize,
     ) -> Result<Vec<f32>, llama_model::ModelError> {
-        let mut carry: Option<Vec<f32>> = None;
-        for shard in &self.shards {
-            let out = shard
-                .decode_shard_batch(tokens, pos0, carry.as_deref())
-                .map_err(|e| llama_model::ModelError::Gpu(e.to_string()))?;
-            carry = Some(out);
-        }
-        carry.ok_or_else(|| llama_model::ModelError::Gpu("nenhum shard".into()))
+        self.em_serie(|shard, x_in| shard.decode_shard_batch(tokens, pos0, x_in))
     }
 
     /// Pipeline de duas GPUs: enquanto a segunda processa o bloco k, a primeira já roda o
@@ -293,6 +313,9 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
         let (Some(&primeiro), Some(&p0)) = (blocos.first(), pos.first()) else {
             return Ok(Vec::new());
         };
+        // Slot k % 2 para o bloco k: enquanto a segunda GPU lê o do bloco k, a primeira só
+        // escreve no do k-1, que a segunda já concluiu.
+        a.usar_slot_p2p(0);
         a.iniciar_lote(primeiro, p0, None).map_err(erro)?;
         for k in 0..blocos.len() {
             let h = a.concluir_lote(pos[k], blocos[k].len()).map_err(erro)?;
@@ -301,10 +324,18 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
                 b.concluir_lote(pos[k - 1], blocos[k - 1].len())
                     .map_err(erro)?;
             }
-            b.iniciar_lote(blocos[k], pos[k], Some(&h)).map_err(erro)?;
+            let h = Self::repassar(a, h);
+            // A primeira GPU submete o k+1 **antes** de a segunda submeter o k. O kernel não
+            // repassa `EXPLICIT_SYNC` ao dma-buf importado, então todo submit da primeira
+            // espera o que a segunda já tiver na fila: na ordem inversa as duas rodavam em
+            // série e o prefill caía de ~1450 para ~830 tok/s.
             if let (Some(prox), Some(&pp)) = (blocos.get(k + 1), pos.get(k + 1)) {
+                a.usar_slot_p2p((k + 1) % 2);
                 a.iniciar_lote(prox, pp, None).map_err(erro)?;
             }
+            b.usar_slot_p2p(k % 2);
+            b.iniciar_lote(blocos[k], pos[k], h.as_deref())
+                .map_err(erro)?;
         }
         let ultimo = blocos.len() - 1;
         b.concluir_lote(pos[ultimo], blocos[ultimo].len())
@@ -379,14 +410,7 @@ impl llama_model::GpuResidentDecode for LayerSplitForward<'_> {
         tokens: &[u32; llama_model::VERIFY_TOK],
         pos0: usize,
     ) -> Result<Vec<f32>, llama_model::ModelError> {
-        let mut carry: Option<Vec<f32>> = None;
-        for shard in &self.shards {
-            let out = shard
-                .verify_shard(tokens, pos0, carry.as_deref())
-                .map_err(|e| llama_model::ModelError::Gpu(e.to_string()))?;
-            carry = Some(out);
-        }
-        carry.ok_or_else(|| llama_model::ModelError::Gpu("nenhum shard".into()))
+        self.em_serie(|shard, x_in| shard.verify_shard(tokens, pos0, x_in))
     }
 
     /// O estado recorrente está dividido entre os shards: todos desfazem os rejeitados.

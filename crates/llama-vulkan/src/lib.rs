@@ -8,6 +8,7 @@ pub mod ffi;
 mod layer_split;
 pub mod matmul;
 mod model_gpu;
+mod p2p;
 pub(crate) mod pipeline;
 mod pstate;
 mod resident;

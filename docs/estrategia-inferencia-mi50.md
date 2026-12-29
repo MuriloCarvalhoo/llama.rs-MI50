@@ -115,6 +115,10 @@ Teto absoluto de 1 GPU com a banda medida (836 GB/s, não os 1024 de spec): 836/
 
 ## 3. O risco que pode inviabilizar o TP: P2P no gfx906
 
+> **Atualização 2026-12-28:** o P2P funciona nesta máquina, com kernel com patch e ordem relaxada
+> do PCIe, e o layer-split já o usa — ver [`hardware.md`](hardware.md). O custo por sincronização
+> do TP não foi medido de novo com ele.
+
 - **[ROCm issue #4793](https://github.com/ROCm/ROCm/issues/4793)** — "MI50 32GB p2p not working":
   matriz de acesso mostra **0** entre as duas MI50 em ROCm 5.7.1 e 6.4.0. **Aberto, sem workaround.**
   A BAR region 0 é 16G num card de 32 GB — ou seja, a BAR não expõe a VRAM inteira, que é o
