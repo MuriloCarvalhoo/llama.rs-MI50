@@ -437,9 +437,16 @@ impl Buf {
         d: &crate::ffi::Device,
         bytes: vk::DeviceSize,
     ) -> Result<Self, MatmulError> {
-        use crate::tensor::{alloc_and_bind, create_buf};
+        use crate::tensor::{alloc_and_bind_cached, create_buf};
         let buffer = create_buf(d, bytes, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        Self::montar(d, buffer, alloc_and_bind(ctx, phys, d, buffer, true), bytes)
+        // Com cache de CPU: a GPU lê os dois tipos a ~13 GB/s, mas o kernel aloca o tipo sem
+        // cache ~8x mais devagar (8 GiB: 44 s contra 6), e em 1M de contexto são 20 GiB.
+        Self::montar(
+            d,
+            buffer,
+            alloc_and_bind_cached(ctx, phys, d, buffer),
+            bytes,
+        )
     }
 
     /// Junta um buffer recém-criado com a memória dele. Se a alocação falhou, o buffer é

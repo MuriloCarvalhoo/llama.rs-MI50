@@ -51,6 +51,11 @@ não cabem na VRAM ficam na RAM, o que só é viável porque a QSA lê ~2 mil po
 prefill, `qsa_uniao.comp` copia cada bloco escolhido da RAM para a VRAM uma vez por passo; sem isso
 o prefill de 64k caía de 1.272 para 357 tok/s.
 
+Essa RAM é do tipo com cache de CPU. No tipo sem cache, usado até 2026-12-29, o modelo de 1M levava
+79 s para abrir e, uma vez, 101 s para fechar, com a tela do KDE travada. Com cache abre em 19 a 20 s
+e fecha em 3 a 5 s, e a GPU lê os dois tipos à mesma velocidade (~13 GB/s; prefill de 150 mil tokens
+a 1.175 tok/s contra 1.182).
+
 Servidor com `--ctx-size 1048576 --mtp`, prompt de código real:
 
 | Prompt | Prefill | Decode |
