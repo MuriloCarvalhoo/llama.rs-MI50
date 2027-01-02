@@ -661,7 +661,10 @@ pub trait GpuResidentDecode {
 /// proposta encadeada (a cabeça realimentada com o próprio hidden). O valor fixa a
 /// largura das pipelines de verify (`COLS` é specialization constant) e o número de
 /// pontos de snapshot (`VERIFY_TOK - 1`).
-pub const VERIFY_TOK: usize = 3;
+pub const VERIFY_TOK: usize = match option_env!("JANELA") {
+    Some(s) => (s.as_bytes()[0] - b'0') as usize,
+    None => 3,
+};
 
 /// Sentinela de `hidden_idx` em [`GpuResidentDecode::propor_mtp`]: alimentar a cabeça com
 /// o hidden do próprio bloco MTP da proposta anterior, em vez de um hidden do tronco.
@@ -1098,55 +1101,43 @@ pub fn passo_mtp(
     pos: usize,
     vocab: usize,
 ) -> Result<PassoMtp, ModelError> {
-    let [p1, p2] = match gpu.adiantada(token, pos) {
+    PASSOS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let props = match gpu.adiantada(token, pos) {
         Some(propostas) => propostas,
         None => {
-            let p1 = gpu.propor_mtp(token, hidden)?;
-            [p1, gpu.propor_mtp(p1, HIDDEN_CABECA)?]
+            let mut ps = [0; VERIFY_TOK - 1];
+            let (mut t, mut h) = (token, hidden);
+            for p in &mut ps {
+                *p = gpu.propor_mtp(t, h)?;
+                (t, h) = (*p, HIDDEN_CABECA);
+            }
+            ps
         }
     };
-    let logits = gpu.decode_verify(&[token, p1, p2], pos)?;
-    let fatia = |i: usize| -> Result<&[f32], ModelError> {
-        logits
+    let mut bloco = [token; VERIFY_TOK];
+    bloco[1..].copy_from_slice(&props);
+    let logits = gpu.decode_verify(&bloco, pos)?;
+    let mut aceitos = [None; VERIFY_TOK - 1];
+    let mut i = 0;
+    loop {
+        let l = logits
             .get(i * vocab..(i + 1) * vocab)
-            .ok_or_else(|| ModelError::Gpu("verify devolveu menos logits que o bloco".into()))
-    };
-    let amostra = |l: &[f32], rng: &mut _| -> Result<u32, ModelError> {
-        u32::try_from(sampler.sample(l, rng)).map_err(|_| ModelError::Overflow)
-    };
-    let t1 = amostra(fatia(0)?, rng)?;
-    if t1 != p1 {
-        // Rejeitou a 1ª: o token certo já veio nos logits[0]. Desfaz os dois do bloco.
-        gpu.rollback_verify(1)?;
-        return Ok(PassoMtp {
-            aceitos: [None; VERIFY_TOK - 1],
-            seguinte: t1,
-            pos: pos + 1,
-            hidden: 0,
-            logits_ultimo: fatia(0)?.to_vec(),
-        });
+            .ok_or_else(|| ModelError::Gpu("verify devolveu menos logits que o bloco".into()))?;
+        let t = u32::try_from(sampler.sample(l, rng)).map_err(|_| ModelError::Overflow)?;
+        if i < VERIFY_TOK - 1 && t == props[i] {
+            aceitos[i] = Some(t);
+            i += 1;
+            continue;
+        }
+        if i < VERIFY_TOK - 1 {
+            gpu.rollback_verify(i + 1)?;
+        }
+        return Ok(PassoMtp { aceitos, seguinte: t, pos: pos + i + 1, hidden: i, logits_ultimo: l.to_vec() });
     }
-    let t2 = amostra(fatia(1)?, rng)?;
-    if t2 != p2 {
-        gpu.rollback_verify(2)?;
-        return Ok(PassoMtp {
-            aceitos: [Some(t1), None],
-            seguinte: t2,
-            pos: pos + 2,
-            hidden: 1,
-            logits_ultimo: fatia(1)?.to_vec(),
-        });
-    }
-    let seguinte = amostra(fatia(2)?, rng)?;
-    Ok(PassoMtp {
-        aceitos: [Some(t1), Some(t2)],
-        seguinte,
-        // O hidden que produziu `seguinte` é o do **último** token do bloco.
-        pos: pos + VERIFY_TOK,
-        hidden: VERIFY_TOK - 1,
-        logits_ultimo: fatia(2)?.to_vec(),
-    })
 }
+
+/// Experimento: passos de MTP desde o início do processo.
+pub static PASSOS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(feature = "gpu")]
 use crate::attention::{KvCache, attention};

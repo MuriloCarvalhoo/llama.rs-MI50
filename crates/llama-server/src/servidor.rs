@@ -297,6 +297,7 @@ fn erro_do_motor(e: &MotorError) -> (u16, Vec<u8>) {
 fn registrar(r: &crate::motor::Resultado) {
     let taxa = |n: usize, ms: f64| if ms > 0.0 { n as f64 / (ms / 1e3) } else { 0.0 };
     let reusados = r.tokens_prompt - r.tokens_prefill;
+    eprintln!("[janela {}] passos acumulados {}", llama_model::VERIFY_TOK, llama_model::PASSOS.load(std::sync::atomic::Ordering::Relaxed));
     eprintln!(
         "[gen] prompt {} tok ({} do cache, {} no prefill) {:.2}s ({:.1} tok/s) | \
          decode {} tok {:.2}s ({:.1} tok/s) | amostragem {:.1}ms/tok | ttft {}",

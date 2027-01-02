@@ -35,7 +35,7 @@ pub use error::ModelError;
 pub use gpu::{
     AuxLayer, GpuAuxWeights, GpuLayerRaw, GpuMatmul, GpuRawWeights, GpuResidentDecode,
     HIDDEN_CABECA, HcRaw, IndexerAux, MTP_ATE, MixerRaw, MoeRaw, MtpAux, MtpRaw, PassoMtp, PleAux,
-    QTensor, TokenEmbd, VERIFY_TOK, gerar_streaming_residente, mtp_compensa,
+    QTensor, TokenEmbd, PASSOS, VERIFY_TOK, gerar_streaming_residente, mtp_compensa,
 };
 pub use model::Model;
 #[cfg(feature = "gpu")]

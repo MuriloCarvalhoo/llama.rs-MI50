@@ -571,7 +571,7 @@ const QSA_BLOCOS_POR_WG_LOTE: u32 = 128;
 
 /// Posições no anel do `qsa_pool.comp`: as 3 de um bloco aberto mais as duas janelas que o MTP
 /// pode desfazer cabem sem uma apagar a outra.
-const QSA_ANEL: usize = 16;
+const QSA_ANEL: usize = 32;
 const _: () = assert!(QSA_ANEL >= QSA_POOL - 1 + 2 * VERIFY_TOK);
 
 /// Indexer da atenção esparsa de uma camada.
