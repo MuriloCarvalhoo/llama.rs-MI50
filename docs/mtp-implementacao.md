@@ -135,7 +135,7 @@ shard, `plan_verify`, com `VERIFY_TOK = 3` tokens fixos e logits de todos:
 | escolha do plano por `Modo` (decode / batch / verify) | `build_plan`, `record_token` |
 | `COLS = VERIFY_TOK` nos matvec | pipelines próprias, geometria do decode (`matvec_geom`) |
 | logits dos três tokens | `b_logits` vira `vocab × 3`; **sem** requantizar |
-| recorrência com pontos de snapshot | `plano_delta_verify` (cópia deliberada de `plano_delta`) |
+| recorrência com pontos de snapshot | `plano_delta` com `n_snap` (os shaders gravam o estado depois de cada token) |
 | API | `ResidentForward::verify_shard`, `GpuResidentDecode::decode_verify` |
 
 O "sem requantizar" é o detalhe que barateia o verify: o `norm_p2` da norma final já escreve

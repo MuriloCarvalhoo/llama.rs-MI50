@@ -26,11 +26,14 @@ layout(set = 0, binding = 0) buffer StateBuf { float s[]; } state_buf;      // i
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; } x_buf;     // [n_tok][canais]
 layout(set = 0, binding = 2) readonly buffer WBuf { float w[]; } w_buf;     // [canais][d_conv]
 layout(set = 0, binding = 3) writeonly buffer OutBuf { float o[]; } out_buf; // [n_tok][canais]
+// Janela depois de cada um dos `n_snap` primeiros tokens, para o verify poder voltar a ela.
+layout(set = 0, binding = 4) writeonly buffer SnapBuf { float s[]; } snap_buf; // [n_snap][canais][d_conv-1]
 
 layout(push_constant) uniform PC {
     uint canais;
     uint d_conv;
     uint n_tok;   // tokens do bloco processados neste dispatch (1 no decode)
+    uint n_snap;  // 0 fora do verify
 } pc;
 
 const uint MAX_PASSOS = 4u;   // cobre d_conv ate 5 (o qwen35 usa 4)
@@ -63,6 +66,16 @@ void main() {
         [[unroll]] for (uint j = 0u; j + 1u < MAX_PASSOS; j++) { jan[j] = jan[j + 1u]; }
         [[unroll]] for (uint j = 0u; j < MAX_PASSOS; j++) {
             if (j + 1u == passos) { jan[j] = atual; }
+        }
+    }
+
+    // A janela depois do token `t` sao as ultimas `passos` entradas ate ele. Laco a parte: no de
+    // cima o desvio custava 17% do prefill desta op.
+    for (uint t = 0u; t < pc.n_snap; t++) {
+        for (uint j = 0u; j < passos; j++) {
+            uint i = t + 1u + j;   // posicao na sequencia janela antiga | bloco
+            snap_buf.s[(t * pc.canais + c) * passos + j] =
+                i < passos ? state_buf.s[base_s + i] : x_buf.x[(i - passos) * pc.canais + c];
         }
     }
 

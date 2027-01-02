@@ -14,7 +14,7 @@
 
 layout(local_size_x = 64) in;
 const uint POOL = 4u;
-const uint ANEL = 16u;   // >= 3 + duas janelas do MTP
+const uint ANEL = 32u;   // >= 3 + duas janelas do MTP, de ate 8 tokens
 const uint DIM = 128u;
 
 layout(set = 0, binding = 0) readonly buffer KBuf { float k[]; } kb;     // [n_tok][DIM], cruas

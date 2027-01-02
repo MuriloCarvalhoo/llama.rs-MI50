@@ -185,8 +185,8 @@ KV — `atencao_fatiada_e_mais_rapida_com_kv_longo`):
 
 São 16 camadas de atenção no modelo: 245 ms/token de atenção viram 27 ms.
 
-A escolha é por token, em `splits_do_kv`: uma fatia a cada 512 posições, teto de 16. Com
-contexto curto o caminho antigo continua sendo o gravado — a redução não se pagaria.
+A escolha é por token, em `splits_do_kv`: uma fatia a cada 512 posições, mínimo de 8 (desde 2027-01-02) e teto de 16. O
+caminho antigo, de um workgroup por cabeça, só roda com `LLAMA_RS_ATTN_SPLIT=1`.
 `LLAMA_RS_ATTN_SPLIT=N` força o número de fatias para comparar os dois no mesmo binário.
 
 Ponta a ponta pelo servidor, **mesmo prompt de 9 110 tokens**, mesma máquina, só o kernel

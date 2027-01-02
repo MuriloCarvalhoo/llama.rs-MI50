@@ -46,6 +46,7 @@ struct PDelta {
     rep: u32,
     n_tok: u32,
     v_stride: u32,
+    n_snap: u32,
 }
 
 /// Push constant do `dn_conv.comp`.
@@ -55,6 +56,7 @@ struct PConv {
     canais: u32,
     d_conv: u32,
     n_tok: u32,
+    n_snap: u32,
 }
 
 /// Push constant do `dn_l2_qk.comp`. `stride` é o passo entre tokens na entrada.
@@ -94,6 +96,7 @@ fn delta_net_bate_com_a_referencia_de_cpu() {
         rep: 1,
         n_tok: 1,
         v_stride: (n_heads * d) as u32,
+        n_snap: 0,
     });
 
     let saida = fwd
@@ -106,6 +109,7 @@ fn delta_net_bate_com_a_referencia_de_cpu() {
                 v.clone(),
                 gb.clone(),
                 vec![0f32; n_heads * d],
+                vec![0f32; 1], // pontos de volta: sem uso com n_snap = 0
             ],
             &push,
             // n_heads * (d / 32): 32 colunas do estado por workgroup (`COLS_POR_WG`).
@@ -171,6 +175,7 @@ fn delta_net_gqa_mapeia_cabeca_de_valor_para_chave_por_modulo() {
         rep: rep as u32,
         n_tok: 1,
         v_stride: (n_heads * d) as u32,
+        n_snap: 0,
     });
 
     let saida = fwd
@@ -183,6 +188,7 @@ fn delta_net_gqa_mapeia_cabeca_de_valor_para_chave_por_modulo() {
                 v.clone(),
                 gb.clone(),
                 vec![0f32; n_heads * d],
+                vec![0f32; 1], // pontos de volta: sem uso com n_snap = 0
             ],
             &push,
             (n_heads * d / 32) as u32,
@@ -269,6 +275,7 @@ fn delta_net_em_bloco_bate_com_a_referencia_token_a_token() {
         rep: rep as u32,
         n_tok: n_tok as u32,
         v_stride: conv_dim as u32,
+        n_snap: (n_tok - 1) as u32,
     });
 
     let saida = fwd
@@ -281,6 +288,7 @@ fn delta_net_em_bloco_bate_com_a_referencia_token_a_token() {
                 v_bind,
                 gb.clone(),
                 vec![0f32; n_tok * value_dim],
+                vec![0f32; (n_tok - 1) * estado0.len()],
             ],
             &push,
             (n_heads * d / 32) as u32,
@@ -306,6 +314,12 @@ fn delta_net_em_bloco_bate_com_a_referencia_token_a_token() {
                 gb[(t * n_heads + h) * 2 + 1],
                 &mut out_cpu[t * value_dim + h * d..t * value_dim + (h + 1) * d],
             );
+        }
+        // O ponto de volta `t` é o estado depois do token `t`: é o que o rollback restaura.
+        if t + 1 < n_tok {
+            let n = estado_cpu.len();
+            let dif = max_dif(&saida[6][t * n..(t + 1) * n], &estado_cpu);
+            assert!(dif < 1e-5, "ponto de volta do token {t} divergiu: {dif}");
         }
     }
 
@@ -341,12 +355,19 @@ fn conv_causal_bate_com_a_referencia_e_desliza_a_janela() {
         canais: canais as u32,
         d_conv: d_conv as u32,
         n_tok: 1,
+        n_snap: 0,
     });
 
     let saida = fwd
         .dbg_dn(
             DnPipe::Conv,
-            &[estado0.clone(), x.clone(), w.clone(), vec![0f32; canais]],
+            &[
+                estado0.clone(),
+                x.clone(),
+                w.clone(),
+                vec![0f32; canais],
+                vec![0f32; 1], // pontos de volta: sem uso com n_snap = 0
+            ],
             &push,
             u32::try_from(canais.div_ceil(64)).unwrap(),
         )
@@ -396,11 +417,13 @@ fn conv_causal_em_bloco_bate_com_a_referencia_token_a_token() {
                 x.clone(),
                 w.clone(),
                 vec![0f32; n_tok * canais],
+                vec![0f32; (n_tok - 1) * estado0.len()],
             ],
             &push_bytes(&PConv {
                 canais: canais as u32,
                 d_conv: d_conv as u32,
                 n_tok: n_tok as u32,
+                n_snap: (n_tok - 1) as u32,
             }),
             u32::try_from(canais.div_ceil(64)).unwrap(),
         )
@@ -420,6 +443,11 @@ fn conv_causal_em_bloco_bate_com_a_referencia_token_a_token() {
             .zip(&bruto)
         {
             *dst = llama_model::delta_net::silu(v);
+        }
+        if t + 1 < n_tok {
+            let n = estado_cpu.len();
+            let dif = max_dif(&saida[4][t * n..(t + 1) * n], &estado_cpu);
+            assert!(dif < 1e-6, "ponto de volta do token {t} divergiu: {dif}");
         }
     }
 

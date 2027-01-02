@@ -90,8 +90,45 @@ O texto gerado é idêntico ao do decode simples. Duas armadilhas:
 
 - **KV da cabeça:** ela precisa ter visto o prompt. `plano_enche_mtp` preenche o cache dela com os
   estados do tronco; sem isso a aceitação da primeira proposta em edição caía de 84% para 74%.
-- **Anel do indexer:** tem 16 posições, não 4. Com 4, a chave de uma proposta recusada apagava a de
+- **Anel do indexer:** tem 32 posições, não 4. Com 4, a chave de uma proposta recusada apagava a de
   uma posição aceita do bloco aberto, e o MTP divergia do decode simples sem erro nenhum.
+
+### Conferir mais tokens por passada
+
+Até 2027-01-02 o custo do verify crescia quase junto com a janela. Tempo de GPU por passada, somando as
+placas, no mesmo texto e com saída idêntica:
+
+| | 1 token | 3 tokens | 8 tokens |
+|---|---:|---:|---:|
+| Antes | 13,8 ms | 21,0 | 39,6 |
+| Agora | 11,6 | 15,9 | 22,0 (23,6 com 8 mil tokens de contexto) |
+
+- **`q8_0_matvec_janela.comp` (14,6 → 6,6 ms com 8 tokens):** o matvec relia a ativação de todos os tokens
+  a cada linha de peso. Agora ela fica em registrador e serve as linhas do workgroup. A redução é em
+  borboleta: cada lane termina com um resultado, no lugar de um `subgroupAdd` por token.
+- **Pontos de volta dentro do shader (8,6 → 2,4):** `delta_net` e `dn_conv` processam a janela num dispatch
+  e gravam o estado depois de cada token. Antes era um dispatch e uma cópia por token.
+- **`moe_router.comp` (2,5 → 0,8; no prefill 21,4 → 8,2 por bloco):** o mesmo desenho, em f32.
+- **Atenção com menos de 4 mil posições em 8 fatias (1,7 → 0,2 por token):** com uma fatia eram 16
+  workgroups numa placa de 60 CUs.
+
+**O verify dá os mesmos bits do decode**, e isso tem de continuar: todo kernel que tem variante por
+largura soma na mesma ordem (testes `janela_q80_da_os_bits_do_matvec_comum` e `roteador_bate_com_a_cpu...`).
+Com temperatura, um bit diferente já muda o texto.
+
+No servidor, com os prompts do `basalt-bench`:
+
+| | Antes | Agora |
+|---|---:|---:|
+| JSON repetitivo | 161 a 165 tok/s | 187 a 194 |
+| Conversa | 90 a 99 | 109 a 117 |
+| Prosa | 67 a 76 | 86 a 89 |
+| Conversa sem MTP | 69 | 84 |
+| Prefill de 16 mil | 1.097 a 1.106 | 1.156 |
+
+**A janela continua em 3.** Com 8, o JSON vai a 219 tok/s, mas a conversa cai para 64: a cabeça MTP
+propõe um token por vez, e quase todas as propostas longas são recusadas. Agrupar os experts no verify
+(`moe_agrupado`) também foi medido e piora: 31,6 ms contra 23,9.
 
 ## Conferência contra o llama.cpp
 
@@ -99,9 +136,9 @@ Teacher forcing sobre a saída ou o texto de referência, comparando o token mai
 
 | Contexto | Token mais provável igual | Diferença média de logprob |
 |---|---|---|
-| ~1,6 mil | 60 de 64 | 0,26 |
-| 6 mil | 95 de 96 | 0,13 |
-| 32 mil | 95 de 96 | 0,10 |
+| ~1,6 mil | 62 de 64 | 0,25 |
+| 6 mil | 94 de 96 | 0,13 |
+| 32 mil | 95 de 96 | 0,09 |
 
 O llama.cpp diverge de si mesmo entre `-sm layer` e `-sm tensor` em 0,13 a 0,19.
 

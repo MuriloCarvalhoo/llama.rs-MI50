@@ -220,6 +220,9 @@ O tempo cresce junto com a janela, então nada se dilui. Tempo de GPU por passad
 
 ## 8. O que dá para fazer no llama.rs
 
+**O item 2 foi feito no mesmo dia:** a passada de 8 tokens caiu de 39,6 para 22,0 ms. As seções acima ficam com
+os números de antes. O estado atual está em [`qwen4.md`](qwen4.md#conferir-mais-tokens-por-passada).
+
 | Ordem | Mudança | Efeito |
 |---|---|---|
 | 1 | `LLAMA_RS_SPLIT=22` e esfriar a `card0` | +10% de prefill, **medido** com o split |

@@ -571,7 +571,7 @@ const QSA_BLOCOS_POR_WG_LOTE: u32 = 128;
 
 /// Posições no anel do `qsa_pool.comp`: as 3 de um bloco aberto mais as duas janelas que o MTP
 /// pode desfazer cabem sem uma apagar a outra.
-const QSA_ANEL: usize = 16;
+const QSA_ANEL: usize = 32;
 const _: () = assert!(QSA_ANEL >= QSA_POOL - 1 + 2 * VERIFY_TOK);
 
 /// Indexer da atenção esparsa de uma camada.
@@ -855,15 +855,77 @@ pub(crate) struct DeltaBufs {
     pub estado: Buf,
     /// [conv_dim * (d_conv - 1)] — os tokens anteriores que a convolução ainda enxerga.
     pub janela: Buf,
-    /// Cópias de `estado` e `janela` depois de cada token do verify menos o último —
-    /// `snap[i]` guarda o estado **depois do token `i`** do bloco.
+    /// `estado` e `janela` depois de cada token do verify menos o último, gravados pelos
+    /// próprios shaders: o ponto `i` guarda o estado **depois do token `i`** do bloco.
     ///
     /// É o que o rollback restaura quando uma proposta da cabeça MTP é rejeitada: manter
-    /// `m` tokens é restaurar `snap[m - 1]`. Vazios sem MTP — são 3,2 MB por camada e
+    /// `m` tokens é restaurar o ponto `m - 1`. `None` sem MTP — são 3,2 MB por camada e
     /// ponto (310 MB total no Qwen3.8-27B), que não faz sentido reservar no caminho
     /// padrão.
-    pub estado_snap: Vec<Buf>,
-    pub janela_snap: Vec<Buf>,
+    pub estado_snap: Option<Buf>,
+    pub janela_snap: Option<Buf>,
+}
+
+impl DeltaBufs {
+    /// (vivo, faixa do ponto `i`) de cada estado recorrente da camada.
+    fn pontos(&self, i: usize) -> impl Iterator<Item = (&Buf, Faixa)> {
+        [
+            (&self.estado, &self.estado_snap),
+            (&self.janela, &self.janela_snap),
+        ]
+        .into_iter()
+        .filter_map(move |(vivo, snap)| {
+            let s = snap.as_ref()?;
+            Some((vivo, (s.buffer, i as vk::DeviceSize * vivo.size, vivo.size)))
+        })
+    }
+}
+
+/// Colunas que o `q8_0_matvec_janela.comp` calcula para a janela do verify.
+const COLS_JANELA: u32 = (VERIFY_TOK as u32).next_power_of_two();
+const _: () = assert!(VERIFY_TOK <= 8);
+
+/// Variantes do `q8_0_matvec_janela.comp`: (blocos por linha, tiles por workgroup, colunas).
+/// Os tiles são os melhores da `bancada_q80_janela` para a forma.
+pub(crate) const JANELA_Q80: [(u32, u32, u32); 9] = [
+    (64, 4, COLS_JANELA),
+    (64, 2, COLS_JANELA),
+    (64, 1, COLS_JANELA),
+    (128, 1, COLS_JANELA),
+    (256, 1, COLS_JANELA),
+    (16, 1, COLS_JANELA),
+    (8, 2, COLS_JANELA),
+    // Uma coluna: só ganha onde a linha não enche a wave.
+    (16, 1, 1),
+    (8, 1, 1),
+];
+
+/// Variantes do `moe_router.comp` — (tokens, tiles) por workgroup: decode, verify e bloco.
+pub const ROTEADOR: [(u32, u32); 3] = [(1, 1), (8, 1), (8, 4)];
+
+/// As specialization constants de uma variante de [`JANELA_Q80`] para `tok` tokens.
+pub(crate) fn spec_janela_q80((nb, tiles, cols): (u32, u32, u32), tok: u32) -> [(u32, u32); 5] {
+    let wg = 64 * nb.div_ceil(64);
+    [(0, wg), (1, nb), (2, tiles), (3, cols), (4, tok)]
+}
+
+/// A variante de [`JANELA_Q80`] para um matvec, ou `None` se o shader comum serve melhor.
+fn janela_q80(modo: Modo, cols: usize, n_in: usize, n_out: usize) -> Option<usize> {
+    match (modo, n_in / 32) {
+        (Modo::Decode, 16) => Some(7),
+        (Modo::Decode, 8) => Some(8),
+        (Modo::Verify, nb) if cols == VERIFY_TOK => match nb {
+            64 if n_out >= 12288 => Some(0),
+            64 if n_out >= 4096 => Some(1),
+            64 => Some(2),
+            128 => Some(3),
+            256 => Some(4),
+            16 => Some(5),
+            8 => Some(6),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Identifica qual pipeline um dispatch usa (resolvido em `pipe_of`).
@@ -891,6 +953,8 @@ pub(crate) enum PipeId {
     MatvecQ5KV,
     MatvecQ6KV,
     MatvecQ4KV,
+    /// Índice em [`JANELA_Q80`]: o Q8_0 com a ativação em registrador.
+    MatvecJanela(usize),
     QuantizeX,
     /// Residual + parciais da RMSNorm — ver `norm_fused.comp`.
     NormFused,
@@ -923,7 +987,8 @@ pub(crate) enum PipeId {
     MoeIq3,
     MoeQ5K,
     MoeQ6K,
-    MoeRouter,
+    /// Índice em [`ROTEADOR`].
+    MoeRouter(usize),
     MoeTopk,
     MoeCombine,
     MoeContar,
@@ -975,6 +1040,7 @@ impl PipeId {
             PipeId::MulMmQ3K => "mul_mm_q3k",
             PipeId::MulMmQ80 => "mul_mm_q80",
             PipeId::MatvecV => "matvec_v",
+            PipeId::MatvecJanela(_) => "matvec_janela",
             PipeId::MatvecQ5KV => "matvec_q5k_v",
             PipeId::MatvecQ6KV => "matvec_q6k_v",
             PipeId::MatvecQ4KV => "matvec_q4k_v",
@@ -1002,7 +1068,7 @@ impl PipeId {
             PipeId::MoeIq3 => "moe_iq3",
             PipeId::MoeQ5K => "moe_q5k",
             PipeId::MoeQ6K => "moe_q6k",
-            PipeId::MoeRouter => "moe_router",
+            PipeId::MoeRouter(_) => "moe_router",
             PipeId::MoeTopk => "moe_topk",
             PipeId::MoeCombine => "moe_combine",
             PipeId::MoeContar => "moe_contar",
@@ -1058,6 +1124,7 @@ impl PipeId {
             | PipeId::MulMmQ3K
             | PipeId::MulMmQ80
             | PipeId::MatvecV
+            | PipeId::MatvecJanela(_)
             | PipeId::MatvecQ5KV
             | PipeId::MatvecQ6KV
             | PipeId::MatvecQ4KV
@@ -1097,7 +1164,7 @@ impl PipeId {
             PipeId::QsaCopiar => (&[3, 4, 5], &[6, 7]),
             PipeId::MtpEh => (&[0, 1], &[2, 3]),
             PipeId::MoeContar => (&[0], &[1]),
-            PipeId::MoeRouter => (&[0, 1], &[2]),
+            PipeId::MoeRouter(_) => (&[0, 1], &[2]),
             PipeId::MoeTopk => (&[0], &[1, 2]),
             // a saída do FFN é inout: entra o compartilhado, sai a soma.
             PipeId::MoeCombine => (&[0, 1, 2], &[0]),
@@ -1117,8 +1184,8 @@ impl PipeId {
             // do slot só existe na gravação — ver `marcar_barreiras`.
             PipeId::KvPack => (&[0, 1], &[2, 3]),
             // o estado recorrente (binding 0) é lido e reescrito no mesmo dispatch.
-            PipeId::DeltaNet => (&[0, 1, 2, 3, 4], &[0, 5]),
-            PipeId::DnConv => (&[0, 1, 2], &[0, 3]),
+            PipeId::DeltaNet => (&[0, 1, 2, 3, 4], &[0, 5, 6]),
+            PipeId::DnConv => (&[0, 1, 2], &[0, 3, 4]),
             PipeId::DnGates => (&[0, 1, 2, 3], &[4]),
             PipeId::DnNorm => (&[0, 1, 2], &[3]),
             // conv (q|k contíguos) → qn, kn.
@@ -1291,18 +1358,16 @@ pub(crate) fn splits_do_bloco(total_len: u32, workgroups: u32) -> u32 {
 
 /// Em quantas fatias dividir o KV. 1 mantém o caminho de um workgroup por cabeça.
 ///
-/// Com o KV curto a cadeia serial do `attention.comp` já é curta e a redução não se
-/// paga; a partir de alguns milhares de posições ela domina o token (medido: 18 GB/s
-/// efetivos contra ~500 GB/s dos matvec) e fatiar recupera a ocupância.
+/// Sem fatiar são 16 workgroups numa placa de 60 CUs. Com 700 posições, 8 fatias levam a
+/// atenção do Qwen4 de 1,73 para 0,27 ms por token (16 fatias: 0,37); dos 4 mil em diante
+/// vale uma por 512 posições. Abaixo disso o número é fixo para o verify, que vê um
+/// `total_len` maior que o do decode, somar na mesma ordem dele.
 pub(crate) fn splits_do_kv(total_len: u32) -> u32 {
     let forcado = SPLITS_FORCADOS.load(std::sync::atomic::Ordering::Relaxed);
     if forcado > 0 {
         return forcado.min(MAX_SPLITS as u32);
     }
-    /// Posições por fatia. Abaixo disso o workgroup nasce sem trabalho suficiente para
-    /// pagar a escrita do parcial.
-    const POR_FATIA: u32 = 512;
-    (total_len / POR_FATIA).clamp(1, MAX_SPLITS as u32)
+    (total_len / 512).clamp(8, MAX_SPLITS as u32)
 }
 
 /// Sobrescreve o número de fatias (0 = automático). `LLAMA_RS_ATTN_SPLIT=N` no ambiente,
@@ -1558,6 +1623,8 @@ pub enum DnPipe {
     KvPack,
     /// Não é do delta net, mas entra aqui para poder ser testado com o mesmo helper.
     QuantizeX,
+    /// Idem: o matvec f32 do roteador, por índice em [`ROTEADOR`].
+    Roteador(usize),
     /// Idem — os dois passos da norma fundida, para testar o batch pela dimensão Y.
     NormFused,
     NormP2,
@@ -1596,6 +1663,8 @@ pub struct ResidentForward<'ctx> {
     pub(crate) mul_mm_q80: ComputePipeline,
     // As mesmas quatro com COLS = VERIFY_TOK, para o plano de verify do MTP.
     pub(crate) matvec_v: ComputePipeline,
+    /// Uma por linha de [`JANELA_Q80`].
+    pub(crate) matvec_janela: Vec<ComputePipeline>,
     pub(crate) matvec_q5k_v: ComputePipeline,
     pub(crate) matvec_q6k_v: ComputePipeline,
     pub(crate) matvec_q4k_v: ComputePipeline,
@@ -1629,7 +1698,7 @@ pub struct ResidentForward<'ctx> {
     pub(crate) moe_iq3: ComputePipeline,
     pub(crate) moe_q5k: ComputePipeline,
     pub(crate) moe_q6k: ComputePipeline,
-    pub(crate) moe_router: ComputePipeline,
+    pub(crate) moe_router: Vec<ComputePipeline>,
     pub(crate) moe_topk: ComputePipeline,
     pub(crate) moe_combine: ComputePipeline,
     pub(crate) moe_contar: ComputePipeline,
@@ -1953,6 +2022,13 @@ impl<'ctx> ResidentForward<'ctx> {
             push_mv,
             &[(0, MATVEC_WG), (1, MATVEC_NUM_ROWS), (2, VERIFY_TOK as u32)],
         )?;
+        let matvec_janela = JANELA_Q80
+            .iter()
+            .map(|&v| {
+                let spec = spec_janela_q80(v, v.2.min(VERIFY_TOK as u32));
+                ComputePipeline::with(d, crate::Q8_0_MATVEC_JANELA_SPV, 5, push_mv, &spec)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let matvec_q5k_v = ComputePipeline::with(d, crate::Q5_K_MATVEC_SPV, 5, push_mv, &geom_v)?;
         let matvec_q6k_v = ComputePipeline::with(
             d,
@@ -1990,8 +2066,8 @@ impl<'ctx> ResidentForward<'ctx> {
         // (x, alpha, beta, a|dt, saída) e (x, w, z, saída).
         // O delta net leva ainda `n_tok` e o passo de `v` entre tokens: o laço do bloco
         // roda dentro do kernel, com o estado em registrador.
-        let delta_net = ComputePipeline::with(d, crate::DELTA_NET_SPV, 6, 20, &[])?;
-        let dn_conv = ComputePipeline::with(d, crate::DN_CONV_SPV, 4, 12, &[])?;
+        let delta_net = ComputePipeline::with(d, crate::DELTA_NET_SPV, 7, 24, &[])?;
+        let dn_conv = ComputePipeline::with(d, crate::DN_CONV_SPV, 5, 16, &[])?;
         let dn_gates = ComputePipeline::with(d, crate::DN_GATES_SPV, 5, 12, &[])?;
         let dn_norm = ComputePipeline::with(d, crate::DN_NORM_SPV, 4, 20, &[])?;
         // (conv, qn, kn) + dim, n_heads, eps, stride.
@@ -2009,7 +2085,13 @@ impl<'ctx> ResidentForward<'ctx> {
         let moe_q6k = ComputePipeline::with(d, crate::MOE_MATVEC_SPV, 5, 16, &[(0, 3)])?;
         // (peso, x, logits) + n_in, n_linhas; (logits, ids, w) + n_expert, n_usados;
         // (f inout, y, w) + n_embd, n_usados.
-        let moe_router = ComputePipeline::with(d, crate::MOE_ROUTER_SPV, 3, 12, &[])?;
+        let moe_router = ROTEADOR
+            .iter()
+            .map(|&(cols, tiles)| {
+                let spec = [(0, cols), (1, tiles)];
+                ComputePipeline::with(d, crate::MOE_ROUTER_SPV, 3, 12, &spec)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let moe_topk = ComputePipeline::with(d, crate::MOE_TOPK_SPV, 3, 8, &[])?;
         let moe_combine = ComputePipeline::with(d, crate::MOE_COMBINE_SPV, 3, 8, &[])?;
         // (ids, mapa) + n_slots, n_expert, bn, max_tiles.
@@ -2080,6 +2162,7 @@ impl<'ctx> ResidentForward<'ctx> {
             mul_mm_q3k,
             mul_mm_q80,
             matvec_v,
+            matvec_janela,
             matvec_q5k_v,
             matvec_q6k_v,
             matvec_q4k_v,
@@ -2426,16 +2509,9 @@ impl<'ctx> ResidentForward<'ctx> {
                             // Os snapshots só existem com MTP: 3,2 MB por camada e ponto
                             // que o caminho padrão nunca leria. Um ponto por token do
                             // verify menos o último.
-                            let snap = |n: usize| -> Result<Vec<Buf>, MatmulError> {
-                                if mtp {
-                                    (0..VERIFY_TOK - 1)
-                                        .map(|_| {
-                                            Buf::device(ctx, phys, d, (n * 4) as vk::DeviceSize)
-                                        })
-                                        .collect()
-                                } else {
-                                    Ok(Vec::new())
-                                }
+                            let snap = |n: usize| {
+                                let bytes = (n * (VERIFY_TOK - 1) * 4) as vk::DeviceSize;
+                                mtp.then(|| Buf::device(ctx, phys, d, bytes)).transpose()
                             };
                             Some(DeltaBufs {
                                 conv1d: mk(&mut upl, &da.conv1d)?,
@@ -2986,28 +3062,38 @@ impl<'ctx> ResidentForward<'ctx> {
         if !ligado || st.cfg.shard.is_last() || st.rollback_cmds.is_empty() {
             return Ok(());
         }
-        // Por buffer de estado: o vivo e os snapshots dele dentro da janela.
-        let mut estados: Vec<(&Buf, &[Buf])> = Vec::new();
-        for dn in st.aux.iter().filter_map(|la| la.delta.as_ref()) {
-            estados.push((&dn.estado, &dn.estado_snap));
-            estados.push((&dn.janela, &dn.janela_snap));
-        }
-        estados.extend(st.ple.iter().map(|p| (&p.hist, p.hist_snap.as_slice())));
+        // Por ponto de volta (o último é depois da janela inteira): o vivo e de onde copiar.
+        let inteiro = |b: &Buf| -> Faixa { (b.buffer, 0, b.size) };
+        let pontos = (0..VERIFY_TOK).map(|i| -> Vec<(&Buf, Faixa)> {
+            let mut v = Vec::new();
+            for dn in st.aux.iter().filter_map(|la| la.delta.as_ref()) {
+                if i + 1 < VERIFY_TOK {
+                    v.extend(dn.pontos(i));
+                } else {
+                    v.extend([&dn.estado, &dn.janela].map(|b| (b, inteiro(b))));
+                }
+            }
+            v.extend(
+                st.ple
+                    .iter()
+                    .map(|p| (&p.hist, inteiro(p.hist_snap.get(i).unwrap_or(&p.hist)))),
+            );
+            v
+        });
 
         let d = &self.dev.device;
         let mut bufs = Vec::new();
         let mut guardar = Vec::new();
-        let mut voltar: Vec<Vec<_>> = vec![Vec::new(); VERIFY_TOK];
-        for (vivo, snaps) in estados {
-            let primeiro = bufs.len();
-            for origem in snaps.iter().chain([vivo]) {
+        let mut voltar: Vec<Vec<_>> = Vec::new();
+        for ponto in pontos {
+            let mut lista = Vec::new();
+            for (vivo, origem) in ponto {
                 let copia = Buf::device(self.ctx, self.phys(), d, vivo.size)?;
-                guardar.push((origem.buffer, copia.buffer, vivo.size));
+                guardar.push((origem, copia.buffer));
+                lista.push((inteiro(&copia), vivo.buffer));
                 bufs.push(copia);
             }
-            for (manter, lista) in voltar.iter_mut().enumerate() {
-                lista.push((bufs[primeiro + manter].buffer, vivo.buffer, vivo.size));
-            }
+            voltar.push(lista);
         }
         let guardar = self.gravar_copias(&guardar)?;
         let voltar = voltar
@@ -3024,10 +3110,10 @@ impl<'ctx> ResidentForward<'ctx> {
         Ok(())
     }
 
-    /// Command buffer reutilizável com as cópias `(origem, destino, bytes)`, entre barreiras.
+    /// Command buffer reutilizável com as cópias `(origem, destino)`, entre barreiras.
     fn gravar_copias(
         &self,
-        copias: &[(vk::Buffer, vk::Buffer, vk::DeviceSize)],
+        copias: &[(Faixa, vk::Buffer)],
     ) -> Result<vk::CommandBuffer, MatmulError> {
         let d = &self.dev.device;
         let info = vk::CommandBufferAllocateInfo {
@@ -3039,9 +3125,9 @@ impl<'ctx> ResidentForward<'ctx> {
         let cmd = d.allocate_command_buffers(&info)?[0];
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())?;
         self.full_barrier(cmd);
-        for &(src, dst, size) in copias {
+        for &((src, src_offset, size), dst) in copias {
             let region = vk::BufferCopy {
-                src_offset: 0,
+                src_offset,
                 dst_offset: 0,
                 size,
             };
@@ -3107,58 +3193,27 @@ impl<'ctx> ResidentForward<'ctx> {
     /// O conteúdo é estático — origem, destino e tamanho de cada cópia são conhecidos na
     /// construção —, então a rejeição de uma proposta custa só um submit, sem gravação.
     fn gravar_rollback(&mut self) -> Result<(), MatmulError> {
-        let d = &self.dev.device;
-        let cmd_pool = self.dev.cmd_pool;
         let Some(st) = self.state.as_ref() else {
             return Ok(());
         };
         let mut cmds = Vec::with_capacity(VERIFY_TOK - 1);
         for ponto in 0..VERIFY_TOK - 1 {
             // As cópias existem só onde há snapshot, ou seja, com MTP e camada linear.
-            let copias: Vec<(vk::Buffer, vk::Buffer, vk::DeviceSize)> = st
+            let copias: Vec<(Faixa, vk::Buffer)> = st
                 .aux
                 .iter()
                 .filter_map(|la| la.delta.as_ref())
-                .flat_map(|dn| {
-                    dn.estado_snap
-                        .get(ponto)
-                        .map(|s| (s.buffer, dn.estado.buffer, dn.estado.size))
-                        .into_iter()
-                        .chain(
-                            dn.janela_snap
-                                .get(ponto)
-                                .map(|s| (s.buffer, dn.janela.buffer, dn.janela.size)),
-                        )
-                })
+                .flat_map(|dn| dn.pontos(ponto))
+                .map(|(vivo, faixa)| (faixa, vivo.buffer))
                 .chain(st.ple.iter().filter_map(|p| {
                     let s = p.hist_snap.get(ponto)?;
-                    Some((s.buffer, p.hist.buffer, p.hist.size))
+                    Some(((s.buffer, 0, p.hist.size), p.hist.buffer))
                 }))
                 .collect();
             if copias.is_empty() {
                 return Ok(());
             }
-            let info = vk::CommandBufferAllocateInfo {
-                command_pool: cmd_pool,
-                level: vk::CommandBufferLevel::PRIMARY,
-                command_buffer_count: 1,
-                ..Default::default()
-            };
-            // device e pool válidos; o buffer é gravado agora e resubmetido depois.
-            let cmd = d.allocate_command_buffers(&info)?[0];
-            let begin = vk::CommandBufferBeginInfo::default();
-            // cmd recém-alocado; as cópias apontam para buffers vivos no state.
-            d.begin_command_buffer(cmd, &begin)?;
-            for (src, dst, size) in &copias {
-                let region = vk::BufferCopy {
-                    src_offset: 0,
-                    dst_offset: 0,
-                    size: *size,
-                };
-                d.cmd_copy_buffer(cmd, *src, *dst, &[region]);
-            }
-            d.end_command_buffer(cmd)?;
-            cmds.push(cmd);
+            cmds.push(self.gravar_copias(&copias)?);
         }
         if let Some(st) = self.state.as_mut() {
             st.rollback_cmds = cmds;
@@ -3606,6 +3661,7 @@ impl<'ctx> ResidentForward<'ctx> {
         st: &ResidentState<'_>,
         la: &LayerAux,
         c: &Cfg,
+        modo: Modo,
         n_tok: usize,
         pesos: (&QWeight, &QWeight, &QWeight),
         mk: &MkDispatch<'_>,
@@ -3640,6 +3696,17 @@ impl<'ctx> ResidentForward<'ctx> {
         let value_dim = dn_cfg.head_v_dim() * dn_cfg.n_v_heads;
         let conv_dim = conv_dim_de(dn_cfg);
         let nt = u32::try_from(n_tok).unwrap_or(1);
+        // No verify os shaders gravam o estado depois de cada token menos o último. Sem onde
+        // gravar não há rollback possível, e um verify sem rollback corrompe o estado na
+        // primeira rejeição — melhor falhar na construção do plano.
+        let (n_snap, est_snap, jan_snap) = if modo == Modo::Verify {
+            match (&da.estado_snap, &da.janela_snap) {
+                (Some(e), Some(j)) => (nt - 1, e, j),
+                _ => return Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT)),
+            }
+        } else {
+            (0, &da.estado, &da.janela)
+        };
         let nb = |n: usize| (n * 4) as vk::DeviceSize;
         // Faixa de um buffer por token, cobrindo o bloco inteiro.
         let nbt = |n: usize| ((n * n_tok) * 4) as vk::DeviceSize;
@@ -3696,13 +3763,18 @@ impl<'ctx> ResidentForward<'ctx> {
                 (b.qkv.buffer, 0, nbt(conv_dim)),
                 (da.conv1d.buffer, 0, da.conv1d.size),
                 (b.conv.buffer, 0, nbt(conv_dim)),
+                (jan_snap.buffer, 0, jan_snap.size),
             ],
             Self::groups_for(conv_dim),
-            PushSpec::Static(push3(
-                u32::try_from(conv_dim).unwrap_or(u32::MAX),
-                u32::try_from(dn_cfg.d_conv).unwrap_or(u32::MAX),
-                nt,
-            )),
+            PushSpec::Static({
+                let mut v = push3(
+                    u32::try_from(conv_dim).unwrap_or(u32::MAX),
+                    u32::try_from(dn_cfg.d_conv).unwrap_or(u32::MAX),
+                    nt,
+                );
+                v.extend_from_slice(&n_snap.to_le_bytes());
+                v
+            }),
         )?);
 
         // L2 por cabeça em q e k, que estão nos dois primeiros terços de `conv` — e por
@@ -3755,6 +3827,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 ),
                 (b.gb.buffer, 0, nbt(dn_cfg.n_v_heads * 2)),
                 (b.out.buffer, 0, nbt(value_dim)),
+                (est_snap.buffer, 0, est_snap.size),
             ],
             u32::try_from(dn_cfg.n_v_heads * dn_cfg.d_state / 32).unwrap_or(u32::MAX),
             PushSpec::Static({
@@ -3765,6 +3838,7 @@ impl<'ctx> ResidentForward<'ctx> {
                 );
                 v.extend_from_slice(&nt.to_le_bytes());
                 v.extend_from_slice(&u32::try_from(conv_dim).unwrap_or(u32::MAX).to_le_bytes());
+                v.extend_from_slice(&n_snap.to_le_bytes());
                 v
             }),
         )?);
@@ -3802,212 +3876,6 @@ impl<'ctx> ResidentForward<'ctx> {
             ],
             u32::try_from((vd_n / 32).div_ceil(64)).unwrap_or(u32::MAX),
             PushSpec::Static(push3(u32::try_from(vd_n).unwrap_or(u32::MAX), 0, 0)),
-        )?);
-        plan.push(mv_com(
-            w_out,
-            &st.b_proj,
-            (&b.xq, &b.xd),
-            value_dim,
-            c.n_embd,
-        )?);
-        Ok(())
-    }
-
-    /// A mesma camada de atenção linear, para o bloco de **dois** tokens do verify.
-    ///
-    /// Duplica `plano_delta` de propósito, e não por descuido: o verify precisa que a
-    /// recorrência seja exatamente `n_tok` dispatches em ordem, com um ponto de parada
-    /// entre eles onde o estado do primeiro token pode ser copiado. O caminho de batch vai
-    /// migrar para um kernel multi-token (uma passada só para os N tokens do bloco), e aí
-    /// esse ponto de parada deixa de existir — o verify não pode herdar essa mudança sem
-    /// perder o rollback.
-    ///
-    /// O snapshot entra em dois lugares, sempre **depois do token 0 e antes do token 1**:
-    /// a janela da convolução (120 KB) e o estado recorrente (3,1 MB). Juntos são 3,2 MB
-    /// por camada; nas 48 camadas lineares do Qwen3.8-27B, ~155 MB — 0,45 ms a 717 GB/s.
-    #[allow(clippy::too_many_arguments)]
-    fn plano_delta_verify(
-        plan: &mut Vec<PlannedOp>,
-        st: &ResidentState,
-        la: &LayerAux,
-        c: &Cfg,
-        pesos: (&QWeight, &QWeight, &QWeight),
-        mk: &MkDispatch<'_>,
-        mv: &MkMatvec<'_>,
-        mv_com: &MkMatvecCom<'_>,
-    ) -> Result<(), MatmulError> {
-        let (w_qkv, w_gate, w_out) = pesos;
-        let n_tok = VERIFY_TOK;
-        let faltando = || MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT);
-        let dn_cfg = c.delta_net.as_ref().ok_or_else(faltando)?;
-        let b = st.dn.as_ref().ok_or_else(faltando)?;
-        let da = la.delta.as_ref().ok_or_else(faltando)?;
-        // Sem os buffers de snapshot não há rollback possível, e um verify sem rollback
-        // corrompe o estado na primeira rejeição — melhor falhar na construção do plano.
-        if da.estado_snap.len() != n_tok - 1 || da.janela_snap.len() != n_tok - 1 {
-            return Err(faltando());
-        }
-
-        let key_dim = dn_cfg.d_state * dn_cfg.n_k_heads;
-        let value_dim = dn_cfg.head_v_dim() * dn_cfg.n_v_heads;
-        let conv_dim = conv_dim_de(dn_cfg);
-        let nb = |n: usize| (n * 4) as vk::DeviceSize;
-        let u = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let push3 = |a: u32, b: u32, c: u32| {
-            let mut v = Vec::with_capacity(12);
-            v.extend_from_slice(&a.to_le_bytes());
-            v.extend_from_slice(&b.to_le_bytes());
-            v.extend_from_slice(&c.to_le_bytes());
-            v
-        };
-        let eps = c.rms_eps;
-
-        // Projeções da entrada já quantizada — batcham por COLS como no resto do plano.
-        plan.push(mv(w_qkv, &b.qkv, c.n_embd, conv_dim)?);
-        plan.push(mv(w_gate, &b.z, c.n_embd, value_dim)?);
-
-        // (g, beta) por cabeça: o peso é indexado pela cabeça, então um dispatch por token.
-        for t in 0..n_tok {
-            plan.push(mk(
-                PipeId::DnGates,
-                &[
-                    (st.b_normed.buffer, nb(t * c.n_embd), nb(c.n_embd)),
-                    (da.alpha.buffer, 0, da.alpha.size),
-                    (da.beta.buffer, 0, da.beta.size),
-                    (da.adt.buffer, 0, da.adt.size),
-                    (
-                        b.gb.buffer,
-                        nb(t * dn_cfg.n_v_heads * 2),
-                        nb(dn_cfg.n_v_heads * 2),
-                    ),
-                ],
-                u(dn_cfg.n_v_heads),
-                PushSpec::Static(push3(u(c.n_embd), u(dn_cfg.n_v_heads), 0)),
-            )?);
-        }
-
-        // Convolução causal: a janela é estado, então os tokens entram em ordem e o
-        // snapshot dela fica entre cada par consecutivo.
-        for t in 0..n_tok {
-            if t >= 1 {
-                plan.push(PlannedOp::copia(
-                    &da.janela,
-                    &da.janela_snap[t - 1],
-                    da.janela.size,
-                ));
-            }
-            plan.push(mk(
-                PipeId::DnConv,
-                &[
-                    (da.janela.buffer, 0, da.janela.size),
-                    (b.qkv.buffer, nb(t * conv_dim), nb(conv_dim)),
-                    (da.conv1d.buffer, 0, da.conv1d.size),
-                    (b.conv.buffer, nb(t * conv_dim), nb(conv_dim)),
-                ],
-                Self::groups_for(conv_dim),
-                // n_tok = 1: aqui cada dispatch processa um token (o batch usa `nt`).
-                PushSpec::Static(push3(u(conv_dim), u(dn_cfg.d_conv), 1)),
-            )?);
-        }
-
-        // L2 por cabeça em q e k, que ocupam os dois primeiros terços de `conv` e por isso
-        // não são contíguos entre tokens: um dispatch por token, os dois tensores juntos.
-        for t in 0..n_tok {
-            plan.push(mk(
-                PipeId::DnL2Qk,
-                &[
-                    (b.conv.buffer, nb(t * conv_dim), nb(2 * key_dim)),
-                    (b.qn.buffer, nb(t * key_dim), nb(key_dim)),
-                    (b.kn.buffer, nb(t * key_dim), nb(key_dim)),
-                ],
-                u(dn_cfg.n_k_heads * 2),
-                PushSpec::Static({
-                    let mut v = Vec::with_capacity(16);
-                    v.extend_from_slice(&u(dn_cfg.d_state).to_le_bytes());
-                    v.extend_from_slice(&u(dn_cfg.n_k_heads).to_le_bytes());
-                    v.extend_from_slice(&eps.to_le_bytes());
-                    // stride entre tokens: sem uso aqui (Y = 1 token por dispatch).
-                    v.extend_from_slice(&0u32.to_le_bytes());
-                    v
-                }),
-            )?);
-        }
-
-        // Recorrência, um token de cada vez, com o snapshot do estado entre eles.
-        for t in 0..n_tok {
-            if t >= 1 {
-                plan.push(PlannedOp::copia(
-                    &da.estado,
-                    &da.estado_snap[t - 1],
-                    da.estado.size,
-                ));
-            }
-            plan.push(mk(
-                PipeId::DeltaNet,
-                &[
-                    (da.estado.buffer, 0, da.estado.size),
-                    (b.qn.buffer, nb(t * key_dim), nb(key_dim)),
-                    (b.kn.buffer, nb(t * key_dim), nb(key_dim)),
-                    (b.conv.buffer, nb(t * conv_dim + 2 * key_dim), nb(value_dim)), // v
-                    (
-                        b.gb.buffer,
-                        nb(t * dn_cfg.n_v_heads * 2),
-                        nb(dn_cfg.n_v_heads * 2),
-                    ),
-                    (b.out.buffer, nb(t * value_dim), nb(value_dim)),
-                ],
-                u(dn_cfg.n_v_heads * dn_cfg.d_state / 32),
-                PushSpec::Static({
-                    let mut v = push3(
-                        u(dn_cfg.d_state),
-                        u(dn_cfg.n_v_heads),
-                        u32::try_from(dn_cfg.n_v_heads / dn_cfg.n_k_heads).unwrap_or(1),
-                    );
-                    // n_tok = 1: um token por dispatch; v_stride não é lido com t = 0,
-                    // mas o layout do shader exige os 20 bytes.
-                    v.extend_from_slice(&1u32.to_le_bytes());
-                    v.extend_from_slice(&u(value_dim).to_le_bytes());
-                    v
-                }),
-            )?);
-        }
-
-        // Norma gated: as cabeças dos dois tokens são contíguas, então o batch é só
-        // multiplicar a contagem de cabeças.
-        let heads_v = dn_cfg.n_v_heads * n_tok;
-        plan.push(mk(
-            PipeId::DnNorm,
-            &[
-                (b.out.buffer, 0, nb(value_dim * n_tok)),
-                (da.norm.buffer, 0, da.norm.size),
-                (b.z.buffer, 0, nb(value_dim * n_tok)),
-                (b.normed.buffer, 0, nb(value_dim * n_tok)),
-            ],
-            u(heads_v),
-            PushSpec::Static({
-                let mut v = Vec::with_capacity(20);
-                v.extend_from_slice(&u(dn_cfg.head_v_dim()).to_le_bytes());
-                v.extend_from_slice(&u(heads_v).to_le_bytes());
-                // Modo: norma gated, com silu ou (Qwen4) sigmoid.
-                let modo_norma = if c.qwen4.is_some() { 3u32 } else { 1 };
-                v.extend_from_slice(&modo_norma.to_le_bytes());
-                v.extend_from_slice(&eps.to_le_bytes());
-                v.extend_from_slice(&u(dn_cfg.head_v_dim()).to_le_bytes()); // stride
-                v
-            }),
-        )?);
-
-        // A saída da recorrência precisa ser requantizada antes do matvec final.
-        let vd_n = value_dim * n_tok;
-        plan.push(mk(
-            PipeId::QuantizeX,
-            &[
-                (b.normed.buffer, 0, nb(vd_n)),
-                (b.xq.buffer, 0, b.xq.size),
-                (b.xd.buffer, 0, b.xd.size),
-            ],
-            u((vd_n / 32).div_ceil(64)),
-            PushSpec::Static(push3(u(vd_n), 0, 0)),
         )?);
         plan.push(mv_com(
             w_out,
@@ -4061,6 +3929,7 @@ impl<'ctx> ResidentForward<'ctx> {
             DnPipe::SwigluQuant => &self.swiglu_quant,
             DnPipe::KvPack => &self.kv_pack,
             DnPipe::QuantizeX => &self.quantize_x,
+            DnPipe::Roteador(i) => &self.moe_router[i],
             DnPipe::NormFused => &self.norm_fused,
             DnPipe::NormP2 => &self.norm_p2,
         };
@@ -5030,6 +4899,7 @@ impl<'ctx> ResidentForward<'ctx> {
             PipeId::MulMmQ3K => &self.mul_mm_q3k,
             PipeId::MulMmQ80 => &self.mul_mm_q80,
             PipeId::MatvecV => &self.matvec_v,
+            PipeId::MatvecJanela(i) => &self.matvec_janela[i],
             PipeId::MatvecQ5KV => &self.matvec_q5k_v,
             PipeId::MatvecQ6KV => &self.matvec_q6k_v,
             PipeId::MatvecQ4KV => &self.matvec_q4k_v,
@@ -5059,7 +4929,7 @@ impl<'ctx> ResidentForward<'ctx> {
             PipeId::MoeIq3 => &self.moe_iq3,
             PipeId::MoeQ5K => &self.moe_q5k,
             PipeId::MoeQ6K => &self.moe_q6k,
-            PipeId::MoeRouter => &self.moe_router,
+            PipeId::MoeRouter(i) => &self.moe_router[i],
             PipeId::MoeTopk => &self.moe_topk,
             PipeId::MoeCombine => &self.moe_combine,
             PipeId::MoeContar => &self.moe_contar,
@@ -5349,6 +5219,12 @@ impl<'ctx> ResidentForward<'ctx> {
                 (gemm, GEMM_LINHAS_POR_WG as usize)
             } else {
                 match w.ty {
+                    gguf::GgmlType::Q8_0
+                        if let Some(i) = janela_q80(largura, cols, n_in, n_out) =>
+                    {
+                        let (_, tiles, colunas) = JANELA_Q80[i];
+                        (PipeId::MatvecJanela(i), (64 / colunas * tiles) as usize)
+                    }
                     gguf::GgmlType::Q8_0 => (
                         match largura {
                             Modo::Decode => PipeId::Matvec,
@@ -5549,11 +5425,7 @@ impl<'ctx> ResidentForward<'ctx> {
             } = &lq.mixer
             {
                 let pesos = (attn_qkv, attn_gate, ssm_out);
-                if modo == Modo::Verify {
-                    Self::plano_delta_verify(&mut plan, st, la, c, pesos, &mk, &mv, &mv_com)?;
-                } else {
-                    Self::plano_delta(&mut plan, st, la, c, n_tok, pesos, &mk, &mv, &mv_com)?;
-                }
+                Self::plano_delta(&mut plan, st, la, c, modo, n_tok, pesos, &mk, &mv, &mv_com)?;
             }
             if !eh_delta {
                 let (w_q, w_k, w_v, w_o) = match &lq.mixer {
@@ -6042,18 +5914,8 @@ impl<'ctx> ResidentForward<'ctx> {
             .ok_or(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT))?;
         let nt = u32::try_from(n_tok).unwrap_or(1);
         let nbt = |n: usize| (n * n_tok * 4) as vk::DeviceSize;
-        let proj = |peso: &Buf, dst: &Buf, n_out: usize| -> Result<PlannedOp, MatmulError> {
-            let op = self.mk_op(
-                PipeId::MoeRouter,
-                &[
-                    (peso.buffer, 0, peso.size),
-                    (st.b_normed.buffer, 0, nbt(c.n_embd)),
-                    (dst.buffer, 0, nbt(n_out)),
-                ],
-                u32::try_from(n_out.div_ceil(4)).unwrap_or(u32::MAX),
-                push_u32(&[c.n_embd, n_out, n_tok]),
-            )?;
-            Ok(Self::com_y(op, nt.div_ceil(8)))
+        let proj = |peso: &Buf, dst: &Buf, n_out: usize| {
+            self.op_roteador(peso, &st.b_normed, dst, n_out, n_tok)
         };
         let pool = |modo: u32, grupos: usize| {
             self.mk_op(
@@ -6413,21 +6275,9 @@ impl<'ctx> ResidentForward<'ctx> {
         let nt = u32::try_from(n_tok).unwrap_or(1);
         let nbt = |n: usize| (n * n_tok * 4) as vk::DeviceSize;
         let largo = c.largura();
-        // O matvec f32 do roteador serve às duas projeções: 4 linhas por workgroup em X, 8
-        // tokens em Y.
-        let proj = |peso: &Buf, dst: &Buf, n_out: usize| -> Result<PlannedOp, MatmulError> {
-            let op = self.mk_op(
-                PipeId::MoeRouter,
-                &[
-                    (peso.buffer, 0, peso.size),
-                    (p.emb.buffer, 0, nbt(c.n_embd)),
-                    (dst.buffer, 0, nbt(n_out)),
-                ],
-                u32::try_from(n_out.div_ceil(4)).unwrap_or(u32::MAX),
-                push_u32(&[c.n_embd, n_out, n_tok]),
-            )?;
-            Ok(Self::com_y(op, nt.div_ceil(8)))
-        };
+        // O matvec f32 do roteador serve às duas projeções.
+        let proj =
+            |peso: &Buf, dst: &Buf, n_out: usize| self.op_roteador(peso, &p.emb, dst, n_out, n_tok);
         let mut push_gate = Vec::with_capacity(12);
         for v in [c.n_embd, q.n_hc] {
             push_gate.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
@@ -6486,6 +6336,39 @@ impl<'ctx> ResidentForward<'ctx> {
             )?);
         }
         Ok(plan)
+    }
+
+    /// Um matvec f32 pelo `moe_router.comp`: `dst[t] = peso · x[t]`, com `n_out` linhas.
+    fn op_roteador(
+        &self,
+        peso: &Buf,
+        x: &Buf,
+        dst: &Buf,
+        n_out: usize,
+        n_tok: usize,
+    ) -> Result<PlannedOp, MatmulError> {
+        const N_IN: usize = 2048; // fixo no shader
+        if peso.size != (n_out * N_IN * 4) as vk::DeviceSize {
+            return Err(MatmulError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT));
+        }
+        let i = match n_tok {
+            1 => 0,
+            2..=8 => 1,
+            _ => 2,
+        };
+        let (cols, tiles) = ROTEADOR[i];
+        let u = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let op = self.mk_op(
+            PipeId::MoeRouter(i),
+            &[
+                (peso.buffer, 0, peso.size),
+                (x.buffer, 0, (N_IN * n_tok * 4) as vk::DeviceSize),
+                (dst.buffer, 0, (n_out * n_tok * 4) as vk::DeviceSize),
+            ],
+            u(n_out).div_ceil(8 * tiles),
+            push_u32(&[N_IN, n_out, n_tok]),
+        )?;
+        Ok(Self::com_y(op, u(n_tok).div_ceil(cols)))
     }
 
     /// Ops dos experts roteados de uma camada MoE, depois do expert compartilhado já ter
@@ -6555,21 +6438,7 @@ impl<'ctx> ResidentForward<'ctx> {
         };
 
         let mut plan = Vec::with_capacity(8);
-        // Cada workgroup cobre 8 tokens do bloco: o peso f32 é lido uma vez para os 8.
-        plan.push(self.mk_op(
-            PipeId::MoeRouter,
-            &[
-                (rot.buffer, 0, rot.size),
-                (st.b_normed.buffer, 0, nbt(c.n_embd)),
-                (mb.logits.buffer, 0, nbt(mc.n_expert + 1)),
-            ],
-            u32::try_from((mc.n_expert + 1).div_ceil(4)).unwrap_or(u32::MAX),
-            u32s(&[c.n_embd, mc.n_expert + 1, n_tok]),
-        )?);
-        // `TOK_POR_WG` do shader: 8 tokens por workgroup em Y.
-        if let Some(PlannedOp::Dispatch { groups_y, .. }) = plan.last_mut() {
-            *groups_y = u32::try_from(n_tok.div_ceil(8)).unwrap_or(1);
-        }
+        plan.push(self.op_roteador(rot, &st.b_normed, &mb.logits, mc.n_expert + 1, n_tok)?);
         plan.push(self.mk_op(
             PipeId::MoeTopk,
             &[
@@ -8077,7 +7946,7 @@ impl Drop for ResidentForward<'_> {
                     ] {
                         b.destroy(d);
                     }
-                    for b in dn.estado_snap.iter().chain(dn.janela_snap.iter()) {
+                    for b in dn.estado_snap.iter().chain(&dn.janela_snap) {
                         b.destroy(d);
                     }
                 }
@@ -8219,7 +8088,10 @@ impl Drop for ResidentForward<'_> {
             &self.dn_norm,
             &self.dn_l2_qk,
             &self.gate_quant,
-        ] {
+        ]
+        .into_iter()
+        .chain(&self.matvec_janela)
+        {
             // handles criados por nós, ordem inversa.
             d.destroy_pipeline(p.pipeline, None);
             d.destroy_pipeline_layout(p.layout, None);

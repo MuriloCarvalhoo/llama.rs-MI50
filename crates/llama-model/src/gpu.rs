@@ -1098,54 +1098,48 @@ pub fn passo_mtp(
     pos: usize,
     vocab: usize,
 ) -> Result<PassoMtp, ModelError> {
-    let [p1, p2] = match gpu.adiantada(token, pos) {
+    let props = match gpu.adiantada(token, pos) {
         Some(propostas) => propostas,
         None => {
-            let p1 = gpu.propor_mtp(token, hidden)?;
-            [p1, gpu.propor_mtp(p1, HIDDEN_CABECA)?]
+            let mut ps = [0; VERIFY_TOK - 1];
+            let (mut t, mut h) = (token, hidden);
+            for p in &mut ps {
+                *p = gpu.propor_mtp(t, h)?;
+                (t, h) = (*p, HIDDEN_CABECA);
+            }
+            ps
         }
     };
-    let logits = gpu.decode_verify(&[token, p1, p2], pos)?;
-    let fatia = |i: usize| -> Result<&[f32], ModelError> {
-        logits
+    let mut bloco = [token; VERIFY_TOK];
+    for (b, p) in bloco.iter_mut().skip(1).zip(props) {
+        *b = p;
+    }
+    let logits = gpu.decode_verify(&bloco, pos)?;
+    let mut aceitos = [None; VERIFY_TOK - 1];
+    let mut i = 0;
+    loop {
+        let l = logits
             .get(i * vocab..(i + 1) * vocab)
-            .ok_or_else(|| ModelError::Gpu("verify devolveu menos logits que o bloco".into()))
-    };
-    let amostra = |l: &[f32], rng: &mut _| -> Result<u32, ModelError> {
-        u32::try_from(sampler.sample(l, rng)).map_err(|_| ModelError::Overflow)
-    };
-    let t1 = amostra(fatia(0)?, rng)?;
-    if t1 != p1 {
-        // Rejeitou a 1ª: o token certo já veio nos logits[0]. Desfaz os dois do bloco.
-        gpu.rollback_verify(1)?;
+            .ok_or_else(|| ModelError::Gpu("verify devolveu menos logits que o bloco".into()))?;
+        let t = u32::try_from(sampler.sample(l, rng)).map_err(|_| ModelError::Overflow)?;
+        // No último token do bloco não há proposta a conferir nem o que desfazer.
+        if let (Some(&p), Some(a)) = (props.get(i), aceitos.get_mut(i)) {
+            if t == p {
+                *a = Some(t);
+                i += 1;
+                continue;
+            }
+            // O token certo já veio nos logits do último aceito: desfaz só o que vem depois.
+            gpu.rollback_verify(i + 1)?;
+        }
         return Ok(PassoMtp {
-            aceitos: [None; VERIFY_TOK - 1],
-            seguinte: t1,
-            pos: pos + 1,
-            hidden: 0,
-            logits_ultimo: fatia(0)?.to_vec(),
+            aceitos,
+            seguinte: t,
+            pos: pos + i + 1,
+            hidden: i,
+            logits_ultimo: l.to_vec(),
         });
     }
-    let t2 = amostra(fatia(1)?, rng)?;
-    if t2 != p2 {
-        gpu.rollback_verify(2)?;
-        return Ok(PassoMtp {
-            aceitos: [Some(t1), None],
-            seguinte: t2,
-            pos: pos + 2,
-            hidden: 1,
-            logits_ultimo: fatia(1)?.to_vec(),
-        });
-    }
-    let seguinte = amostra(fatia(2)?, rng)?;
-    Ok(PassoMtp {
-        aceitos: [Some(t1), Some(t2)],
-        seguinte,
-        // O hidden que produziu `seguinte` é o do **último** token do bloco.
-        pos: pos + VERIFY_TOK,
-        hidden: VERIFY_TOK - 1,
-        logits_ultimo: fatia(2)?.to_vec(),
-    })
 }
 
 #[cfg(feature = "gpu")]

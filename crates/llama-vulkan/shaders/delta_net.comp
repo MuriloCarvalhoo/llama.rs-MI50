@@ -55,6 +55,8 @@ layout(set = 0, binding = 3) readonly buffer VBuf { float v[]; } v_buf;  // [n_t
 // (g, beta) por cabeca, empacotados num vec2: os dois sao lidos juntos e uma vez so.
 layout(set = 0, binding = 4) readonly buffer GBuf { vec2 gb[]; } g_buf;  // [n_tok][n_heads]
 layout(set = 0, binding = 5) writeonly buffer OutBuf { float o[]; } out_buf; // [n_tok][n_heads][d]
+// Estado depois de cada um dos `n_snap` primeiros tokens, para o verify poder voltar a ele.
+layout(set = 0, binding = 6) writeonly buffer SnapBuf { float s[]; } snap_buf; // [n_snap][n_heads][d][d]
 
 layout(push_constant) uniform PC {
     uint d;        // dimensao da cabeca (= d_state); o shader usa `D`, o plano garante d == D
@@ -65,6 +67,7 @@ layout(push_constant) uniform PC {
     // e uma fatia do buffer da convolucao, que traz q | k | v por token — entao o passo e
     // `conv_dim`, e so o chamador o conhece.
     uint v_stride;
+    uint n_snap;   // 0 fora do verify
 } pc;
 
 void main() {
@@ -127,6 +130,12 @@ void main() {
 
         if (lane == 0u) {
             out_buf.o[t * out_stride + base_h + col] = acc * inversesqrt(float(D));
+        }
+        if (t < pc.n_snap) {
+            uint base_snap = t * pc.n_heads * D * D + base_col;
+            [[unroll]] for (uint r = 0u; r < POR_LANE; r++) {
+                snap_buf.s[base_snap + r * LANES + lane] = s_reg[r];
+            }
         }
     }
 

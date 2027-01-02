@@ -50,9 +50,15 @@ void main() {
         // iteracoes inuteis. `row` independe de lane, logo o break e uniforme no subgroup.
         if (row >= pc.n_out) { break; }
         uint roff = row * row_stride;
-        float acc[COLS];
-        for (uint c = 0u; c < COLS; c++) { acc[c] = 0.0; }
-        for (uint b = lane; b < n_blocks; b += WG) {
+        float s[COLS];
+        for (uint c = 0u; c < COLS; c++) { s[c] = 0.0; }
+        // Cada trecho de WG blocos e reduzido antes de somar o seguinte. E a ordem do
+        // `q8_0_matvec_janela.comp`: com ela o verify da os mesmos bits do decode.
+        for (uint k = 0u; k < n_blocks; k += WG) {
+            uint b = k + lane;
+            float acc[COLS];
+            for (uint c = 0u; c < COLS; c++) { acc[c] = 0.0; }
+            if (b < n_blocks) {
             uint boff = roff + b * 9u;
             // uint[boff] = scale f16 nos 16 bits baixos (pad nos altos, ignorado).
             float d_w = unpackHalf2x16(weight_buf.w[boff]).x;
@@ -67,13 +73,14 @@ void main() {
                 for (uint g = 0u; g < 8u; g++) {
                     isum = dotPacked4x8AccSatEXT(wp[g], xq_buf.xq[cb * 8u + g], isum);
                 }
-                acc[c] += d_w * xd_buf.xd[cb] * float(isum);
+                acc[c] = d_w * xd_buf.xd[cb] * float(isum);
             }
+            }
+            for (uint c = 0u; c < COLS; c++) { s[c] += subgroupAdd(acc[c]); }
         }
         for (uint c = 0u; c < COLS; c++) {
-            float s = subgroupAdd(acc[c]);
             if (gl_SubgroupInvocationID == 0u) {
-                out_buf.y[c * pc.n_out + row] = pc.tem_bias != 0u ? s + bias_buf.b[row] : s;
+                out_buf.y[c * pc.n_out + row] = pc.tem_bias != 0u ? s[c] + bias_buf.b[row] : s[c];
             }
         }
     }

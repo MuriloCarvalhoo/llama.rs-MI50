@@ -1,0 +1,153 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_quad : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Matvec Q8_0 contra `TOK` colunas, calculadas em `COLS` (1, 2, 4 ou 8) >= TOK. Mesmos bindings e mesma matematica do
+// `q8_0_matvec.comp`; o que muda e o que se le da memoria por linha de peso:
+//
+// - la cada bloco de peso (9 uints) rele a ativacao de todas as colunas (8 uints cada). Aqui a
+//   ativacao fica em registrador e serve todas as linhas do workgroup;
+// - la sao `COLS` `subgroupAdd` por linha. Aqui a reducao e em borboleta: a cada estagio metade
+//   das somas vai para a lane vizinha, e no fim cada uma das 64 lanes tem um dos 64 resultados do
+//   tile (64/COLS linhas x COLS colunas);
+// - linha com menos de 64 blocos ocupa so parte da wave, e as outras lanes fazem outras linhas;
+//   linha com mais de 64 e dividida entre as waves do workgroup, que somam pela LDS.
+//
+// O resultado e igual bit a bit ao do `q8_0_matvec.comp`: a arvore de somas e a mesma.
+layout(constant_id = 0) const uint WG = 64u;    // 64 x ondas por linha
+layout(constant_id = 1) const uint NB = 64u;    // blocos de 32 por linha: 8, 16, 32 ou multiplo de 64
+layout(constant_id = 2) const uint TILES = 4u;  // tiles de 64/COLS linhas por workgroup
+layout(constant_id = 3) const uint COLS = 8u;
+layout(constant_id = 4) const uint TOK = 8u;
+
+layout(local_size_x_id = 0) in;
+
+layout(set = 0, binding = 0) readonly buffer WeightBuf { uint w[]; } weight_buf;
+layout(set = 0, binding = 1) readonly buffer XqBuf { int xq[]; } xq_buf;
+layout(set = 0, binding = 2) readonly buffer XdBuf { float xd[]; } xd_buf;
+layout(set = 0, binding = 3) writeonly buffer OutBuf { float y[]; } out_buf;
+layout(set = 0, binding = 4) readonly buffer BiasBuf { float b[]; } bias_buf;
+
+layout(push_constant) uniform PC {
+    uint n_in;
+    uint n_out;
+    uint row_offset;
+    uint tem_bias;
+} pc;
+
+const uint ONDAS = WG / 64u;
+const uint NBL = NB < 64u ? NB : 64u;   // blocos que a wave cobre por passo
+const uint LPP = 64u / NBL;             // linhas por passo
+const uint LPT = 64u / COLS;            // linhas por tile
+const uint PASSOS = NBL / COLS;         // passos por tile
+const uint N = TILES * PASSOS;
+
+shared float parcial[ONDAS > 1u ? WG * TILES : 1u];
+
+struct Bloco { float d; int q[8]; };
+
+Bloco ler(uint row, uint b) {
+    Bloco p;
+    uint o = (row * NB + b) * 9u;
+    p.d = unpackHalf2x16(weight_buf.w[o]).x;
+    [[unroll]] for (uint g = 0u; g < 8u; g++) { p.q[g] = int(weight_buf.w[o + 1u + g]); }
+    return p;
+}
+
+// O valor de `x` na lane vizinha do estagio `e`: a que difere desta so no bit `e`.
+float vizinha(float x, uint e) {
+    if (e == 0u) { return subgroupQuadSwapHorizontal(x); }
+    if (e == 1u) { return subgroupQuadSwapVertical(x); }
+    if (e == 2u) { return subgroupShuffleXor(x, 4u); }
+    if (e == 3u) { return subgroupShuffleXor(x, 8u); }
+    if (e == 4u) { return subgroupShuffleXor(x, 16u); }
+    return subgroupShuffleXor(x, 32u);
+}
+
+float a[64];
+
+// Reduz `n` somas de `a` a uma por lane, trocando com as vizinhas a partir do estagio `e`.
+// Devolve em `a[0]` a soma e no retorno qual das `n` ficou nesta lane.
+uint borboleta(uint n, uint e, uint lane) {
+    uint qual = 0u;
+    [[unroll]] for (uint m = n / 2u; m > 0u; m /= 2u) {
+        bool alta = ((lane >> e) & 1u) != 0u;
+        [[unroll]] for (uint i = 0u; i < m; i++) {
+            float minha = alta ? a[i + m] : a[i];
+            float dela = alta ? a[i] : a[i + m];
+            a[i] = minha + vizinha(dela, e);
+        }
+        qual += alta ? m : 0u;
+        e++;
+    }
+    return qual;
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint onda = gl_LocalInvocationID.x / 64u;
+    uint b = onda * 64u + lane % NBL;
+    uint lin0 = gl_WorkGroupID.x * TILES * LPT;
+    uint lin = lin0 + lane / NBL;
+
+    int x[COLS * 8u];
+    float dx[COLS];
+    [[unroll]] for (uint c = 0u; c < TOK; c++) {
+        uint cb = c * NB + b;
+        [[unroll]] for (uint g = 0u; g < 8u; g++) { x[c * 8u + g] = xq_buf.xq[cb * 8u + g]; }
+        dx[c] = xd_buf.xd[cb];
+    }
+
+    float v[TILES * PASSOS];
+    uint col = 0u;
+    // O bloco do passo seguinte sai da memoria enquanto o atual e calculado.
+    Bloco prox = ler(lin, b);
+    [[unroll]] for (uint p = 0u; p < N; p++) {
+        Bloco w = prox;
+        if (p + 1u < N) { prox = ler(lin + (p + 1u) * LPP, b); }
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            int s = 0;
+            [[unroll]] for (uint g = 0u; g < 8u; g++) {
+                s = dotPacked4x8AccSatEXT(w.q[g], x[c * 8u + g], s);
+            }
+            a[c] = c < TOK ? w.d * dx[c] * float(s) : 0.0;
+        }
+        col = borboleta(COLS, 0u, lane);
+        v[p] = a[0];
+    }
+
+    const uint E = COLS == 1u ? 0u : COLS == 2u ? 1u : COLS == 4u ? 2u : 3u;
+    [[unroll]] for (uint t = 0u; t < TILES; t++) {
+        [[unroll]] for (uint i = 0u; i < PASSOS; i++) { a[i] = v[t * PASSOS + i]; }
+        uint passo = borboleta(PASSOS, E, lane);
+        float s = a[0];
+        uint row = lin0 + t * LPT + passo * LPP + lane / NBL;
+        if (ONDAS > 1u) {
+            parcial[t * WG + onda * 64u + lane] = s;
+            continue;
+        }
+        if (row < pc.n_out && col < TOK) {
+            out_buf.y[col * pc.n_out + row] = pc.tem_bias != 0u ? s + bias_buf.b[row] : s;
+        }
+    }
+    if (ONDAS > 1u) {
+        barrier();
+        // Os tiles se dividem entre as ondas; com um tile so, a primeira onda soma tudo.
+        [[unroll]] for (uint t = 0u; t < TILES; t++) {
+            if (t % ONDAS != onda) { continue; }
+            float s = 0.0;
+            [[unroll]] for (uint o = 0u; o < ONDAS; o++) { s += parcial[t * WG + o * 64u + lane]; }
+            uint passo = 0u;
+            [[unroll]] for (uint m = PASSOS / 2u, e = E; m > 0u; m /= 2u, e++) {
+                passo += ((lane >> e) & 1u) != 0u ? m : 0u;
+            }
+            uint row = lin0 + t * LPT + passo * LPP + lane / NBL;
+            if (row < pc.n_out && col < TOK) {
+                out_buf.y[col * pc.n_out + row] = pc.tem_bias != 0u ? s + bias_buf.b[row] : s;
+            }
+        }
+    }
+}

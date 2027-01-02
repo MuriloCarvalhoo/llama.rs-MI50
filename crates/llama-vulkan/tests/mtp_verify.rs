@@ -56,6 +56,7 @@ struct PushDelta {
     rep: u32,
     n_tok: u32,
     v_stride: u32,
+    n_snap: u32,
 }
 
 /// Um passo da recorrência: devolve (estado depois, saída).
@@ -82,6 +83,7 @@ fn passo_delta(
                 v.to_vec(),
                 gb.to_vec(),
                 out,
+                vec![0f32; 1], // pontos de volta: sem uso com n_snap = 0
             ],
             push,
             groups,
@@ -122,6 +124,7 @@ fn snapshot_do_estado_desfaz_exatamente_um_token() {
         rep: 1,
         n_tok: 1,
         v_stride: (n_heads * d) as u32,
+        n_snap: 0,
     });
     let groups = (n_heads * d / 32) as u32;
     // Três tokens diferentes: um token repetido esconderia um estado que não avançou.

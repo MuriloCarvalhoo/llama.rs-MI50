@@ -444,3 +444,156 @@ fn bancada_mul_mm() {
         }
     }
 }
+
+/// Pesos Q8_0 no layout da GPU: blocos de 36 B (escala f16, 2 B de folga, 32 i8).
+fn pesos_q80(n_in: usize, n_out: usize, semente: u64) -> Vec<u8> {
+    let mut r = Xs(semente | 1);
+    let mut w = vec![0u8; n_in / 32 * n_out * 36];
+    for b in w.as_chunks_mut::<36>().0 {
+        b[0..2].copy_from_slice(&(0x1000u16 + (r.prox() % 1024) as u16).to_le_bytes());
+        for q in &mut b[4..] {
+            *q = r.prox() as u8;
+        }
+    }
+    w
+}
+
+/// Os matvec Q8_0 do Qwen4-35B-A3B: nome, n_in, n_out e quantos há por passada do modelo.
+const FORMAS_Q80: [(&str, usize, usize, usize); 10] = [
+    ("qkv_gate", 2048, 12288, 30),
+    ("saida", 2048, 248_320, 1),
+    ("ssm_out", 4096, 2048, 30),
+    ("attn_q", 2048, 8192, 10),
+    ("attn_output", 4096, 2048, 10),
+    ("hc_down", 8192, 260, 80),
+    ("hc_up", 256, 8192, 80),
+    ("shexp/kv", 2048, 512, 100),
+    ("shexp_down", 512, 2048, 40),
+    ("beta_alpha", 2048, 64, 30),
+];
+
+/// O matvec Q8_0 de 8 colunas do verify largo: `q8_0_matvec.comp` contra
+/// `q8_0_matvec_janela.comp`, em tempo por forma e em bits.
+#[test]
+#[ignore = "bancada de desempenho: ocupa a GPU e só imprime"]
+fn bancada_q80_janela() {
+    let Ok(ctx) = VulkanContext::new() else {
+        return;
+    };
+    let Some(phys) = device_sem_monitor(&ctx) else {
+        return;
+    };
+    let dev = VulkanDevice::create(&ctx, phys).unwrap();
+    let pstate = phys
+        .pci
+        .as_deref()
+        .and_then(|p| crate::pstate::Pstate::novo(p, "bancada"));
+    let mede = |k: &Kernel<'_>, w: &[u8], x: &[f32], n_in, n_out, cols| {
+        let mut y = Vec::new();
+        let us = (0..3)
+            .map(|_| {
+                if let Some(p) = &pstate {
+                    p.em_uso(false);
+                }
+                let (t, yy) = medir(&ctx, phys, &dev, k, w, x, n_in, n_out, cols);
+                y = yy;
+                t
+            })
+            .fold(f64::MAX, f64::min);
+        (us, y)
+    };
+    // `LLAMA_RS_BANCADA_COLS`: 1, 2, 4 ou 8 colunas (padrão 8).
+    let cols: usize = std::env::var("LLAMA_RS_BANCADA_COLS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let mut total = [0.0; 2];
+    for (nome, n_in, n_out, vezes) in FORMAS_Q80 {
+        let w = pesos_q80(n_in, n_out, 7);
+        let x = ativacao(n_in * cols, 3);
+        let spec = [(0, 64), (1, 1), (2, cols as u32)];
+        let atual = Kernel {
+            spv: crate::Q8_0_MATVEC_SPV,
+            spec: &spec,
+            rows_por_wg: 1,
+        };
+        let (ta, ya) = mede(&atual, &w, &x, n_in, n_out, cols);
+        eprint!("{nome:<12} {n_in:>5}->{n_out:<6} {cols} col {ta:>7.1} µs |");
+        let mut melhor = f64::MAX;
+        for tiles in [1u32, 2, 4, 8] {
+            let nb = (n_in / 32) as u32;
+            let spec = [
+                (0, 64 * nb.div_ceil(64)),
+                (1, nb),
+                (2, tiles),
+                (3, cols as u32),
+                (4, cols as u32),
+            ];
+            let k = Kernel {
+                spv: crate::Q8_0_MATVEC_JANELA_SPV,
+                spec: &spec,
+                rows_por_wg: 64 / cols as u32 * tiles,
+            };
+            let (t, y) = mede(&k, &w, &x, n_in, n_out, cols);
+            let iguais = ya.iter().zip(&y).filter(|(a, b)| a == b).count();
+            let dif = ya
+                .iter()
+                .zip(&y)
+                .map(|(a, b)| (a - b).abs() / a.abs().max(1e-3))
+                .fold(0f32, f32::max);
+            eprint!(" t{tiles} {t:>6.1}");
+            if tiles == 1 {
+                let pct = 100.0 * iguais as f64 / y.len() as f64;
+                eprint!(" ({pct:.0}% iguais, dif {dif:.0e})");
+            }
+            assert!(ya == y, "{nome} tiles {tiles}: diverge ({dif:e})");
+            melhor = melhor.min(t);
+        }
+        let gbs = w.len() as f64 / (melhor * 1e3);
+        eprintln!(" | {gbs:.0} GB/s");
+        for (s, t) in total.iter_mut().zip([ta, melhor]) {
+            *s += t * vezes as f64 / 1e3;
+        }
+    }
+    eprintln!(
+        "passada inteira, {cols} colunas: atual {:.2} ms, janela {:.2} ms",
+        total[0], total[1]
+    );
+}
+
+/// O verify tem de dar os mesmos bits do decode, senão o MTP muda o texto: cada variante do
+/// `q8_0_matvec_janela.comp` que o plano usa, contra o `q8_0_matvec.comp`.
+#[test]
+fn janela_q80_da_os_bits_do_matvec_comum() {
+    let Ok(ctx) = VulkanContext::new() else {
+        return;
+    };
+    let Some(phys) = device_sem_monitor(&ctx) else {
+        return;
+    };
+    let dev = VulkanDevice::create(&ctx, phys).unwrap();
+    for (i, (nb, tiles, cols)) in crate::resident_forward::JANELA_Q80.into_iter().enumerate() {
+        let n_in = nb as usize * 32;
+        // Linhas que não fecham um tile, como as 260 do `hc_down`.
+        let n_out = 261;
+        let w = pesos_q80(n_in, n_out, 11);
+        for tok in 1..=cols {
+            let x = ativacao(n_in * tok as usize, 5);
+            let comum = Kernel {
+                spv: crate::Q8_0_MATVEC_SPV,
+                spec: &[(0, 64), (1, 1), (2, tok)],
+                rows_por_wg: 1,
+            };
+            let janela = Kernel {
+                spv: crate::Q8_0_MATVEC_JANELA_SPV,
+                spec: &crate::resident_forward::spec_janela_q80((nb, tiles, cols), tok),
+                rows_por_wg: 64 / cols * tiles,
+            };
+            let tok = tok as usize;
+            let (_, a) = medir(&ctx, phys, &dev, &comum, &w, &x, n_in, n_out, tok);
+            let (_, b) = medir(&ctx, phys, &dev, &janela, &w, &x, n_in, n_out, tok);
+            assert!(a.iter().any(|v| *v != 0.0));
+            assert_eq!(a, b, "variante {i} com {tok} tokens");
+        }
+    }
+}

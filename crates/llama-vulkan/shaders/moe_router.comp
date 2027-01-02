@@ -1,23 +1,32 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_quad : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_control_flow_attributes : require
 
 // Logits do roteador de um MoE: l[t][r] = W[r, :] · x[t, :], com W e x em f32.
 //
 // W é o `ffn_gate_inp` ([n_expert][n_in]) com o `ffn_gate_inp_shexp` ([n_in]) anexado como
 // última linha — o truque do Strata: o gate do expert compartilhado sai do mesmo dispatch.
-// x é a saída f32 da norma do FFN (`b_normed`).
+// x é a saída f32 da norma do FFN (`b_normed`). O Qwen4 usa o mesmo kernel nas projeções f32
+// do indexer e dos n-gramas.
 //
-// Uma wave por linha, com a linha inteira em registrador (n_in / 64 floats por lane), e
-// TOK_POR_WG tokens do bloco por workgroup (grid Y): o peso sai da memória uma vez para
-// cada TOK_POR_WG tokens, e não uma vez por token (eram 2,1 MB relidos por token e camada
-// no bloco de 256). Com o bloco inteiro num workgroup sobravam 65 workgroups em série pelos
-// 256 tokens — ficou 2× mais lento.
+// O desenho do `q8_0_matvec_janela.comp`: cada uma das 4 waves do workgroup cobre um quarto da
+// linha, guarda em registrador a entrada de `COLS` tokens (8 floats por lane e token) e passa
+// por todas as linhas do workgroup; a redução em borboleta deixa um resultado por lane, e as
+// waves somam pela LDS. Com uma wave por linha relendo a entrada a cada token eram 21 ms por
+// bloco de 256 no Qwen4, ~25x a conta. A ordem das somas não depende de `COLS`: o verify dá os
+// mesmos bits do decode.
+//
+// `N_IN` é constante para os laços desenrolarem; o plano recusa outro n_in.
+layout(constant_id = 0) const uint COLS = 8u;    // tokens por workgroup: 1 ou 8
+layout(constant_id = 1) const uint TILES = 1u;   // tiles de LPT linhas por workgroup
 
 layout(local_size_x = 256) in;
-// Teto de n_in / 256 (vec4 por lane): 8 cobre n_in até 2048.
-const uint MAX_VEC4 = 8u;
-const uint TOK_POR_WG = 8u;
+const uint N_IN = 2048u;
+const uint ONDAS = 4u;
+const uint LPT = 8u;               // linhas por tile
+const uint N = TILES * LPT;        // linhas por workgroup
 
 layout(set = 0, binding = 0) readonly buffer WeightBuf { vec4 w[]; } weight_buf;
 layout(set = 0, binding = 1) readonly buffer XBuf { vec4 x[]; } x_buf;
@@ -29,25 +38,92 @@ layout(push_constant) uniform PC {
     uint n_tok;
 } pc;
 
+shared float parcial[ONDAS * 64u * TILES];
+
+// O valor de `v` na lane que difere desta só no bit `e`.
+float vizinha(float v, uint e) {
+    if (e == 0u) { return subgroupQuadSwapHorizontal(v); }
+    if (e == 1u) { return subgroupQuadSwapVertical(v); }
+    if (e == 2u) { return subgroupShuffleXor(v, 4u); }
+    if (e == 3u) { return subgroupShuffleXor(v, 8u); }
+    if (e == 4u) { return subgroupShuffleXor(v, 16u); }
+    return subgroupShuffleXor(v, 32u);
+}
+
+float a[64];
+
+// Reduz `n` somas de `a` a uma por lane, trocando com as vizinhas a partir do estágio `e`.
+// Devolve em `a[0]` a soma e no retorno qual das `n` ficou nesta lane.
+uint borboleta(uint n, uint e, uint lane) {
+    uint qual = 0u;
+    [[unroll]] for (uint m = n / 2u; m > 0u; m /= 2u) {
+        bool alta = ((lane >> e) & 1u) != 0u;
+        [[unroll]] for (uint i = 0u; i < m; i++) {
+            float minha = alta ? a[i + m] : a[i];
+            float dela = alta ? a[i] : a[i + m];
+            a[i] = minha + vizinha(dela, e);
+        }
+        qual += alta ? m : 0u;
+        e++;
+    }
+    return qual;
+}
+
 void main() {
     uint lane = gl_SubgroupInvocationID;
-    uint linha = gl_WorkGroupID.x * 4u + gl_SubgroupID;
-    if (linha >= pc.n_linhas) { return; }
-    uint n4 = pc.n_in / 4u;
-    uint por_lane = n4 / 64u;
-    vec4 wr[MAX_VEC4];
-    for (uint k = 0u; k < por_lane; k++) {
-        wr[k] = weight_buf.w[linha * n4 + lane + 64u * k];
+    uint onda = gl_LocalInvocationID.x / 64u;
+    uint k = (onda * 64u + lane) * 2u;   // vec4 dentro da linha
+    uint lin0 = gl_WorkGroupID.x * N;
+    uint t0 = gl_WorkGroupID.y * COLS;
+    const uint N4 = N_IN / 4u;
+
+    vec4 x[COLS * 2u];
+    [[unroll]] for (uint c = 0u; c < COLS; c++) {
+        // Coluna além do bloco repete o último token e não é escrita.
+        uint t = min(t0 + c, pc.n_tok - 1u);
+        x[c * 2u] = x_buf.x[t * N4 + k];
+        x[c * 2u + 1u] = x_buf.x[t * N4 + k + 1u];
     }
-    uint t0 = gl_WorkGroupID.y * TOK_POR_WG;
-    for (uint t = t0; t < min(t0 + TOK_POR_WG, pc.n_tok); t++) {
-        float acc = 0.0;
-        for (uint k = 0u; k < por_lane; k++) {
-            acc += dot(wr[k], x_buf.x[t * n4 + lane + 64u * k]);
+
+    float v[TILES * LPT];
+    uint col = 0u;
+    [[unroll]] for (uint r = 0u; r < N; r++) {
+        uint o = min(lin0 + r, pc.n_linhas - 1u) * N4 + k;
+        vec4 w0 = weight_buf.w[o];
+        vec4 w1 = weight_buf.w[o + 1u];
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            vec4 x0 = x[c * 2u];
+            vec4 x1 = x[c * 2u + 1u];
+            float s = w0.x * x0.x;
+            s = fma(w0.y, x0.y, s);
+            s = fma(w0.z, x0.z, s);
+            s = fma(w0.w, x0.w, s);
+            s = fma(w1.x, x1.x, s);
+            s = fma(w1.y, x1.y, s);
+            s = fma(w1.z, x1.z, s);
+            a[c] = fma(w1.w, x1.w, s);
         }
-        float s = subgroupAdd(acc);
-        if (lane == 0u) {
-            out_buf.l[t * pc.n_linhas + linha] = s;
-        }
+        col = borboleta(COLS, 0u, lane);
+        v[r] = a[0];
+    }
+
+    const uint E = COLS == 1u ? 0u : 3u;
+    const uint DONAS = COLS * LPT;     // lanes com resultado próprio; as outras o repetem
+    uint lin = 0u;
+    [[unroll]] for (uint t = 0u; t < TILES; t++) {
+        [[unroll]] for (uint i = 0u; i < LPT; i++) { a[i] = v[t * LPT + i]; }
+        lin = borboleta(LPT, E, lane);
+        [[unroll]] for (uint e = E + 3u; e < 6u; e++) { a[0] += vizinha(a[0], e); }
+        parcial[(t * ONDAS + onda) * 64u + lane] = a[0];
+    }
+    barrier();
+    // As ondas dividem os tiles; com um tile só, a primeira soma tudo.
+    [[unroll]] for (uint t = 0u; t < TILES; t++) {
+        if (t % ONDAS != onda) { continue; }
+        float s = 0.0;
+        [[unroll]] for (uint o = 0u; o < ONDAS; o++) { s += parcial[(t * ONDAS + o) * 64u + lane]; }
+        uint linha = lin0 + t * LPT + lin;
+        uint tok = t0 + col;
+        if (lane < DONAS && linha < pc.n_linhas && tok < pc.n_tok) { out_buf.l[tok * pc.n_linhas + linha] = s; }
     }
 }

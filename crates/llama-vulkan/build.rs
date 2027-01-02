@@ -4,6 +4,7 @@ fn main() {
     // (arquivo, env var). O matvec já existia; os demais entram na Fase 1C.
     let shaders = [
         ("q8_0_matvec.comp", "Q8_0_MATVEC_SPV"),
+        ("q8_0_matvec_janela.comp", "Q8_0_MATVEC_JANELA_SPV"),
         ("quantize_x.comp", "QUANTIZE_X_SPV"),
         ("q5_k_matvec.comp", "Q5_K_MATVEC_SPV"),
         ("q6_k_matvec.comp", "Q6_K_MATVEC_SPV"),

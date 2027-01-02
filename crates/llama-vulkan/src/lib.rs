@@ -21,9 +21,10 @@ pub use dual_gpu::DualGpuMatmul;
 pub use layer_split::LayerSplitForward;
 pub use model_gpu::GpuWeights;
 pub use resident::ResidentGpu;
-pub use resident_forward::{DnPipe, GpuSpan, ResidentForward, Shard, forcar_splits};
+pub use resident_forward::{DnPipe, GpuSpan, ROTEADOR, ResidentForward, Shard, forcar_splits};
 
 pub(crate) const Q8_0_MATVEC_SPV: &[u8] = include_bytes!(concat!(env!("Q8_0_MATVEC_SPV")));
+pub(crate) const Q8_0_MATVEC_JANELA_SPV: &[u8] = include_bytes!(env!("Q8_0_MATVEC_JANELA_SPV"));
 pub(crate) const QUANTIZE_X_SPV: &[u8] = include_bytes!(concat!(env!("QUANTIZE_X_SPV")));
 pub(crate) const Q5_K_MATVEC_SPV: &[u8] = include_bytes!(concat!(env!("Q5_K_MATVEC_SPV")));
 pub(crate) const Q6_K_MATVEC_SPV: &[u8] = include_bytes!(concat!(env!("Q6_K_MATVEC_SPV")));

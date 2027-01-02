@@ -314,3 +314,46 @@ fn moe_agrupado_iq3_xxs_bate_com_a_cpu() {
     moe_agrupado_caso(GgmlType::IQ3_XXS, false);
     moe_agrupado_caso(GgmlType::IQ3_XXS, true);
 }
+
+/// O matvec f32 do roteador contra a CPU em cada variante do plano, e com os mesmos bits em
+/// todas: o verify (8 colunas) tem de escolher os experts que o decode (1 coluna) escolheria.
+#[test]
+fn roteador_bate_com_a_cpu_e_da_os_mesmos_bits_em_qualquer_largura() {
+    let Ok(ctx) = llama_vulkan::VulkanContext::new() else {
+        return;
+    };
+    if ctx.amd_compute_devices().is_empty() {
+        return;
+    }
+    let fwd = llama_vulkan::ResidentForward::new_pipelines_only(&ctx).unwrap();
+    let (n_in, linhas, n_tok) = (2048usize, 257usize, 35usize);
+    let w = ativ(n_in * linhas, 3);
+    let x = ativ(n_in * n_tok, 8);
+    let roda = |i: usize, x: &[f32]| -> Vec<f32> {
+        let (cols, tiles) = llama_vulkan::ROTEADOR[i];
+        let n = x.len() / n_in;
+        let push: Vec<u8> = [n_in, linhas, n]
+            .iter()
+            .flat_map(|&v| (v as u32).to_le_bytes())
+            .collect();
+        let bufs = [w.clone(), x.to_vec(), vec![0f32; linhas * n]];
+        let (gx, gy) = (
+            (linhas as u32).div_ceil(8 * tiles),
+            (n as u32).div_ceil(cols),
+        );
+        let qual = llama_vulkan::DnPipe::Roteador(i);
+        fwd.dbg_dn_xy(qual, &bufs, &push, gx, gy).unwrap()[2].clone()
+    };
+    let decode: Vec<f32> = x.chunks(n_in).flat_map(|t| roda(0, t)).collect();
+    for (t, l) in decode.chunks(linhas).enumerate() {
+        let xt = &x[t * n_in..(t + 1) * n_in];
+        let cpu: Vec<f32> = w
+            .chunks(n_in)
+            .map(|r| r.iter().zip(xt).map(|(a, b)| a * b).sum())
+            .collect();
+        let e = erro_rel(l, &cpu);
+        assert!(e < 1e-4, "token {t} divergiu da CPU: {e}");
+    }
+    assert_eq!(roda(1, &x), decode, "verify");
+    assert_eq!(roda(2, &x), decode, "bloco");
+}
